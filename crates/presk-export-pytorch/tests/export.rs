@@ -94,6 +94,8 @@ fn training_and_graph_files() {
         checkpoint_dir: Some("ckpt/".into()),
         key: false,
         rand: false,
+        sgd: None,
+        states: false,
         dims: vec![("B".into(), 32), ("T".into(), 8)],
         comments: vec!["The `parallel` and `precision` clauses are reproduced as comments in train_minigpt.py.".into()],
     };

@@ -77,9 +77,10 @@ impl Checker<'_> {
                     ("optimizer", Expr::Var { path }) => {
                         if !self.prog.units[self.unit].optimizers.contains_key(&path.segs[0].name) {
                             self.error(Diagnostic::error("E2010", format!("`optimizer`: no `optimizer {}` block in this file", path.dotted())).label(path.span, "expected the name of an optimizer block"));
-                        } else if path.segs[0].name != "adamw" {
-                            // The block's name is the algorithm (question 30).
-                            self.error(Diagnostic::error("E2010", format!("`optimizer {}`: only `adamw` is implemented in 0.2.0", path.segs[0].name)).label(path.span, "unknown optimizer algorithm").help("name the block `optimizer adamw { … }`; the name selects the update rule"));
+                        } else if !matches!(path.segs[0].name.as_str(), "adamw" | "sgd") {
+                            // The block's name is the algorithm (question 30):
+                            // `adamw`, and `sgd` since 0.19.0 (question 91, D224).
+                            self.error(Diagnostic::error("E2010", format!("`optimizer {}`: the optimizers are `adamw` and `sgd`", path.segs[0].name)).label(path.span, "unknown optimizer algorithm").help("name the block `optimizer adamw { … }` or `optimizer sgd { … }`; the name selects the update rule"));
                         } else {
                             optimizer = Some(path.segs[0].name.clone());
                         }
@@ -220,6 +221,34 @@ impl Checker<'_> {
         }
         Some(p)
     }
+}
+
+/// The dimensions of `run` bound from the data file `path` instead of the
+/// run's own (`presk train --data FILE`, plan 0.19.0 step 3, the user's
+/// addition, D224): `batch(B = n)` binds the batch axis as for the run's
+/// file, and the file's samples, matched against the objective's sample
+/// type, bind the others. So a run can read a file its `stream`, relative
+/// to the program, cannot name, of other dimensions than its own file's,
+/// or when that file does not exist. The error is the message of `E2010`'s
+/// mismatch.
+pub fn bind_data(prog: &ElabProgram, run: &TrainingRun, path: &Path) -> Result<BTreeMap<DimVar, u64>, String> {
+    let Some(pipe) = &run.data else {
+        return Err("the training run has no `data` field, whose `batch(B = n)` gives the batch's size".into());
+    };
+    let mut dims = BTreeMap::new();
+    for len in batch_axis_lens(&run.batch_ty) {
+        if !bind(&mut dims, &len, pipe.batch as u64) {
+            return Err(format!("`batch(B = {})` disagrees with the batch axis of the objective", pipe.batch));
+        }
+    }
+    let reader = presk_data::Reader::open(path).map_err(|e| e.message)?;
+    let file_ty = reader.header().sample_ty.clone();
+    let layout = reader.layout().map_err(|e| e.message)?;
+    match_layout(&run.sample_ty, layout, &mut dims, prog).map_err(|msg| {
+        let n = prog.names();
+        format!("the file holds samples of type `{file_ty}` but the objective expects samples of type `{}`: {msg}", run.sample_ty.display(&n))
+    })?;
+    Ok(dims)
 }
 
 /// The batch type without its `batch` axis; an error message when a leaf has

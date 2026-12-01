@@ -426,7 +426,9 @@ attend : [q C∞, k C∞, v C∞] uses none
 
 Constants can be overridden from the command line; the assertions are
 re-checked. With three heads, `HD = 8 / 3` is not a natural number and the
-assertion fails (the first and last of the errors printed):
+assertion fails (the first two of the errors printed, in the file's order
+since 0.19.0 step 1, which decides a file's assertions before its types;
+the unresolved names after them follow from `HD`):
 
 ```sh
 presk check examples/tutorial/03_attention.psk --const H=3
@@ -442,7 +444,6 @@ presk check examples/tutorial/03_attention.psk --const H=3
    |
    | Note: constants are evaluated exactly: a division must be exact and the result non-negative
 ---'
-…
 [E1004] Error: static assertion fails: D % H == 0
    ,-[ examples/tutorial/03_attention.psk:5:1 ]
    |
@@ -450,6 +451,7 @@ presk check examples/tutorial/03_attention.psk --const H=3
    | ^^^^^^^^^^^^|^^^^^^^^^^^
    |             `------------- `D % H == 0` is false with the constants of this file
 ---'
+…
 ```
 
 Running needs the file dimensions `B` and `T`; the bound on `T` is enforced:

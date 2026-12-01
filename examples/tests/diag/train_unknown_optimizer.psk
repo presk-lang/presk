@@ -1,15 +1,16 @@
--- E2010: the optimizer block's name is the algorithm; only adamw exists in 0.2.0.
+-- E2010: the optimizer block's name is the algorithm; adamw exists since 0.2.0
+-- and sgd since 0.19.0, and no other.
 dim B
 module Toy {
   param w : ℝ[4]
   fn apply(x : ℝ[batch: B, 4]) -> ℝ[batch: B, 4] = x * w
 }
 fn loss(θ : params Toy, batch : ℝ[batch: B, 4]) -> ℝ[] = mean(Toy.apply(θ, batch))
-optimizer sgd {
+optimizer lamb {
   lr : f64 = 0.1
 }
 training run {
   model     = Toy
   objective = loss
-  optimizer = sgd
+  optimizer = lamb
 }

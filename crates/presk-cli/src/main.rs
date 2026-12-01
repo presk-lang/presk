@@ -106,6 +106,12 @@ enum Command {
         /// interpreter and the native backends, whose values are a format's.
         #[arg(long, conflicts_with_all = ["json", "verbose"])]
         codes: bool,
+        /// Write the result to this data file instead of printing it: one
+        /// sample of the result's type, its reals the executor's numbers in
+        /// `f64`, exactly (plan 0.19.0 step 6). For a result too large to
+        /// print, as Llama 3.1 8B's logits over a prompt, 2.2·10⁸ numbers.
+        #[arg(long, value_name = "FILE.psk.d", conflicts_with_all = ["json", "verbose", "codes"])]
+        out: Option<PathBuf>,
         /// Unroll `stack{L}` into L calls instead of a fold (debugging aid).
         #[arg(long)]
         unroll_stack: bool,
@@ -337,6 +343,14 @@ enum Command {
         /// Override the checkpoint directory (`final.psk.d` is written there).
         #[arg(long, value_name = "DIR")]
         ckpt: Option<PathBuf>,
+        /// Start from these weights, a checkpoint of the model's tree,
+        /// instead of the initializer's draw.
+        #[arg(long, value_name = "FILE.psk.d")]
+        weights: Option<PathBuf>,
+        /// Also write the optimizer's state beside `final.psk.d`
+        /// (`final.opt.psk.d`, or `final.opt.<i>.psk.d` for each of its trees).
+        #[arg(long)]
+        optimizer_state: bool,
         /// Machine-readable log on stdout.
         #[arg(long)]
         json: bool,
@@ -832,6 +846,12 @@ enum Command {
         bits: u32,
         #[arg(long, value_name = "FILE.json")]
         out: Option<PathBuf>,
+        /// Also write the entry's exact result, as `presk run --backend
+        /// interp --json --result-only --digits 17` prints it at these bits
+        /// (plan 0.19.0 step 7, D228): the reference a gap is measured
+        /// against, from the run the envelope is measured on.
+        #[arg(long, value_name = "FILE.json")]
+        result: Option<PathBuf>,
         /// Also record each site's smallest and largest value, which an
         /// asymmetric scale and its zero point are computed from (`presk
         /// scales`, plan 0.18.0 step 4).
@@ -1491,7 +1511,7 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::Run { file, entry, dims, consts, seed, bits, digits, json, verbose, result_only, codes, unroll_stack, backend, realize, plan, opt, profile, data, samples, from, weights, threads, remat } => { set_threads(threads); set_remat(remat); run(&file, entry.as_deref(), &dims, &consts, seed, bits, digits as usize, (json, verbose, result_only, codes), unroll_stack, backend, &parse_plan(plan.as_deref(), &realize), Opt { on: opt, profile }, data, samples, from, weights) }
+        Command::Run { file, entry, dims, consts, seed, bits, digits, json, verbose, result_only, codes, out, unroll_stack, backend, realize, plan, opt, profile, data, samples, from, weights, threads, remat } => { set_threads(threads); set_remat(remat); run(&file, entry.as_deref(), &dims, &consts, seed, bits, digits as usize, (json, verbose, result_only, codes), out.as_deref(), unroll_stack, backend, &parse_plan(plan.as_deref(), &realize), Opt { on: opt, profile }, data, samples, from, weights) }
         Command::Export { file, target: ExportTarget::C, mode: Some(ExportMode::Scop), out, shapes, stack, conformance_entry, train, serve, dims, consts, seed, opt, profile, entry, realize, weights, plan, threads, no_exact, straight_line, placed: _, llvm: _, remat } => {
             set_remat(remat);
             let pytorch = [("--shapes", shapes.is_some()), ("--stack", stack.is_some()), ("--conformance-entry", conformance_entry.is_some()), ("--train", train), ("--opt", opt), ("--profile", profile.is_some())];
@@ -1567,7 +1587,7 @@ fn main() -> ExitCode {
             let opts = presk_serve::ServeOptions { weights, prompt: prompt_tokens, tokens, seed, bits, realize: parse_realize(&realize), temperature, dims: named };
             serve(&file, &consts, entry.as_deref(), opts, backend, json, Opt { on: opt, profile })
         }
-        Command::Train { file, consts, data, steps, epochs, seed, bits, log_every, ckpt, json, backend, realize, plan, opt, profile, threads, remat, host_profile } => {
+        Command::Train { file, consts, data, steps, epochs, seed, bits, log_every, ckpt, weights, optimizer_state, json, backend, realize, plan, opt, profile, threads, remat, host_profile } => {
             set_remat(remat);
             set_threads(threads);
             if host_profile && !matches!(backend, BackendKind::Native | BackendKind::Llvm) {
@@ -1575,10 +1595,14 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             let plan = parse_plan(plan.as_deref(), &realize);
-            train(&file, &consts, presk_train::TrainOptions { data, steps, epochs, seed, bits, realize: plan.realization.clone(), ckpt, checkpoints: true }, &plan, log_every, json, backend, Opt { on: opt, profile }, host_profile)
+            train(&file, &consts, presk_train::TrainOptions { data, steps, epochs, seed, bits, realize: plan.realization.clone(), ckpt, checkpoints: true, weights, optimizer_state }, &plan, log_every, json, backend, Opt { on: opt, profile }, host_profile)
         }
-        Command::Calibrate { file, precision: _, step: true, consts, data, samples, from, seed, bits, out, weights, warmup, steps, realize, profile, reference, remat, .. } => {
+        Command::Calibrate { file, precision: _, step: true, consts, data, samples, from, seed, bits, out, result, weights, warmup, steps, realize, profile, reference, remat, .. } => {
             set_remat(remat);
+            if result.is_some() {
+                eprintln!("presk calibrate: --result writes an entry's exact result, and --step measures a training step");
+                return ExitCode::from(2);
+            }
             let native_reference = match reference.as_str() {
                 "exact" => false,
                 "f64" => true,
@@ -1594,7 +1618,7 @@ fn main() -> ExitCode {
             let a = step::StepArgs { file: &file, consts: &consts, weights: &weights, warmup, data: data.as_deref(), from, samples: samples.unwrap_or(2), steps, seed, bits };
             step::calibrate(&a, &realize, out.as_deref(), profile.as_deref(), native_reference)
         }
-        Command::Calibrate { file, precision, entry, dims, consts, data, samples, from, seed, bits, out, range, formats, compare, weights, steps, realize, profile, reference, remat, .. } => {
+        Command::Calibrate { file, precision, entry, dims, consts, data, samples, from, seed, bits, out, result, range, formats, compare, weights, steps, realize, profile, reference, remat, .. } => {
             set_remat(remat);
             if steps.is_some() || !realize.is_empty() || profile.is_some() || reference != "exact" {
                 eprintln!("presk calibrate: --steps, --realize, --profile and --reference are for a training step: add --step");
@@ -1607,7 +1631,7 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            calibrate_precision(&file, precision, entry.as_deref(), &dims, &consts, data.as_deref(), samples, from, seed, bits, out.as_deref(), range, formats, compare.as_deref(), weights.as_deref())
+            calibrate_precision(&file, precision, entry.as_deref(), &dims, &consts, data.as_deref(), samples, from, seed, bits, (out.as_deref(), result.as_deref()), range, formats, compare.as_deref(), weights.as_deref())
         }
         Command::Scales { realize, precision, out } => scales(&realize, &precision, &out),
         Command::Quantize { file, realize, list, entry, dims, consts, weights, backend, data, samples, from, bits, seed } => quantize(&file, &parse_realize(&realize), list, &entry, &dims, &consts, weights.as_deref(), backend, data.as_deref().map(|d| (d, from, samples)), bits, seed),
@@ -2380,7 +2404,7 @@ fn calibrate_precision(
     from: usize,
     seed: u64,
     bits: u32,
-    out: Option<&Path>,
+    (out, result_file): (Option<&Path>, Option<&Path>),
     range: bool,
     formats: Vec<presk_format::Float>,
     compare: Option<&Path>,
@@ -2416,13 +2440,32 @@ fn calibrate_precision(
         return ExitCode::from(2);
     }
     let c = presk_driver::precision::Calibrate { file, entry, dims, consts, data, samples, from, seed, bits, weights, range, formats };
-    let env = match presk_driver::precision::calibrate(&core, &prog, &c) {
+    let presk_driver::precision::Calibrated { env, func, dims: named, result } = match presk_driver::precision::calibrate_result(&core, &prog, &c) {
         Ok(e) => e,
         Err(m) => {
             eprintln!("presk calibrate: {m}");
             return ExitCode::from(1);
         }
     };
+    // The exact result, as `presk run --json --result-only --digits 17`
+    // prints it (plan 0.19.0 step 7, D228), before the envelope's lines.
+    if let Some(path) = result_file {
+        let j = serde_json::json!({
+            "entry": entry,
+            "seed": seed,
+            "bits": bits,
+            "dims": named.iter().map(|(n, v)| (n.clone(), serde_json::json!(v))).collect::<serde_json::Map<_, _>>(),
+            "result": presk_interp::run::to_json_typed(&result.to_interp(bits), &core.func(func).ret, 17),
+        });
+        drop(result);
+        if let Err(e) = std::fs::write(path, serde_json::to_string_pretty(&j).unwrap() + "\n") {
+            eprintln!("presk calibrate: --result: {}: {e}", path.display());
+            return ExitCode::from(1);
+        }
+        println!("presk calibrate: wrote the exact result to {}", path.display());
+    } else {
+        drop(result);
+    }
     for line in presk_driver::text::calibrate(&env, entry, bits) {
         println!("{line}");
     }
@@ -3710,7 +3753,8 @@ fn parse_dims(dims: &[String]) -> Result<Vec<(String, u64)>, ExitCode> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(file: &Path, entry: Option<&str>, dims: &[String], consts: &[String], seed: u64, bits: u32, digits: usize, (json, verbose, result_only, codes): (bool, bool, bool, bool), unroll_stack: bool, backend: BackendKind, plan: &presk_rt::Plan, opt: Opt, data: Option<PathBuf>, samples: Option<usize>, from: usize, weights: Option<PathBuf>) -> ExitCode {
+#[allow(clippy::too_many_arguments)]
+fn run(file: &Path, entry: Option<&str>, dims: &[String], consts: &[String], seed: u64, bits: u32, digits: usize, (json, verbose, result_only, codes): (bool, bool, bool, bool), out_file: Option<&Path>, unroll_stack: bool, backend: BackendKind, plan: &presk_rt::Plan, opt: Opt, data: Option<PathBuf>, samples: Option<usize>, from: usize, weights: Option<PathBuf>) -> ExitCode {
     let realize = &plan.realization;
     let dims = match parse_dims(dims) {
         Ok(d) => d,
@@ -3752,12 +3796,18 @@ fn run(file: &Path, entry: Option<&str>, dims: &[String], consts: &[String], see
         eprintln!("presk run: --codes prints the codes of the formats a value is stored in, and the reference interpreter's values are exact reals: run on --backend kernel, native or llvm");
         return ExitCode::from(2);
     }
+    if out_file.is_some() && matches!(backend, BackendKind::Interp) {
+        eprintln!("presk run: --out writes the executor's numbers in `f64`, and the reference interpreter's values are exact reals: run on --backend kernel, native or llvm");
+        return ExitCode::from(2);
+    }
+    // `--codes` and `--out` take the result as the backend gave it.
+    let keep_raw = codes || out_file.is_some();
     let opts = presk_interp::RunOptions { entry: entry.to_string(), dims, seed, bits, digits };
     // The result as the backend gave it, for `--codes`.
     let raw: std::cell::RefCell<Option<presk_rt::Value>> = std::cell::RefCell::new(None);
     let compute = |b: &mut dyn presk_rt::Backend| match (&data, &weights) {
-        // `--codes`: the run of the arms below, the result kept as it is.
-        (_, None) if codes => {
+        // `--codes` and `--out`: the run of the arms below, the result kept as it is.
+        (_, None) if keep_raw => {
             let (func, fdims, inputs, mut args) = match &data {
                 Some(path) => presk_train::args_on_data(&core, &prog, &opts, path, from, samples).map_err(|e| presk_rt::RtError { code: e.code, message: e.message, span: e.span })?,
                 None => {
@@ -3788,9 +3838,11 @@ fn run(file: &Path, entry: Option<&str>, dims: &[String], consts: &[String], see
                     ((func, fdims, inputs, args), described)
                 }
             };
+            // A parameter the realization stores in the type its file holds
+            // it in is read in that type (plan 0.19.0 step 6, D227).
             args[0] = match &described {
-                Some(s) => presk_driver::entry::read_given_params(&core, &prog, s, w)?,
-                None => presk_rt::load_params(w, &args[0])?,
+                Some(s) => presk_driver::entry::read_given_params_stored(&core, &prog, s, w, &realize.params)?,
+                None => presk_rt::load_params_stored(w, &args[0], &realize.params)?,
             };
             // What `--json` and `--verbose` print as the parameters is the
             // checkpoint's, as it is read and before a `quant` map rounds it,
@@ -3807,7 +3859,7 @@ fn run(file: &Path, entry: Option<&str>, dims: &[String], consts: &[String], see
             let p = b.prepare(func, &fdims, realize)?;
             let result = b.call(&p, args)?;
             let dims_named: Vec<(String, u64)> = fdims.iter().map(|(v, n)| (prog.dim_name(*v), *n)).collect();
-            if codes {
+            if keep_raw {
                 *raw.borrow_mut() = Some(result);
                 return Ok(presk_interp::RunOutput { entry: opts.entry.clone(), func, dims: dims_named, inputs, result: presk_interp::Value::Nat(0) });
             }
@@ -3834,6 +3886,18 @@ fn run(file: &Path, entry: Option<&str>, dims: &[String], consts: &[String], see
             // values (D99's addendum), though it is indices below 2 at run time.
             let f = core.func(out.func);
             let param_ty = |i: usize| f.params.get(i).map_or(&presk_types::Ty::Nat, |p| &p.ty);
+            if let (Some(v), Some(path)) = (raw.borrow().as_ref(), out_file) {
+                return match result_to_data(v).and_then(|(ty, layout, d)| presk_data::write(path, &ty, &layout, std::slice::from_ref(&d)).map(|_| ty).map_err(|e| e.to_string())) {
+                    Ok(ty) => {
+                        eprintln!("presk run: wrote {} (1 sample of type {ty})", path.display());
+                        ExitCode::SUCCESS
+                    }
+                    Err(m) => {
+                        eprintln!("presk run: --out: {m}");
+                        ExitCode::from(1)
+                    }
+                };
+            }
             if let Some(v) = raw.borrow().as_ref() {
                 return match codes_json(v) {
                     Ok(c) => {
@@ -3873,6 +3937,32 @@ fn run(file: &Path, entry: Option<&str>, dims: &[String], consts: &[String], see
             }
             ExitCode::SUCCESS
         }
+    }
+}
+
+/// A result as one sample of a data file (`presk run --out`, plan 0.19.0
+/// step 6): its type, closed, with the result's axis names, its layout and
+/// its numbers, the reals in `f64` exactly, the indices as they are.
+fn result_to_data(v: &presk_rt::Value) -> Result<(String, presk_data::Layout, presk_data::Value), String> {
+    use presk_data::{Layout, Leaf};
+    use presk_rt::{Buf, Value};
+    let axes = |t: &presk_rt::Tensor| t.axes.iter().map(|a| a.name.as_ref().map_or(a.len.to_string(), |n| format!("{n}: {}", a.len))).collect::<Vec<_>>().join(", ");
+    let shape = |t: &presk_rt::Tensor| t.axes.iter().map(|a| a.len).collect::<Vec<_>>();
+    match v {
+        Value::Real(t) => Ok((format!("ℝ[{}]", axes(t)), Layout::Leaf(Leaf::Real { shape: shape(t) }), presk_data::Value::Real(t.data.to_f64().to_vec()))),
+        Value::Idx { bound, t } => {
+            let Buf::I64(xs) = &t.data else {
+                return Err(format!("indices held as {}", t.data.dtype()));
+            };
+            Ok((format!("idx[{bound}][{}]", axes(t)), Layout::Leaf(Leaf::Idx { bound: *bound, shape: shape(t) }), presk_data::Value::Idx(xs.iter().map(|x| *x as u64).collect())))
+        }
+        Value::Tuple(vs) => {
+            let parts = vs.iter().map(result_to_data).collect::<Result<Vec<_>, _>>()?;
+            let ty = format!("({})", parts.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "));
+            let (layouts, values): (Vec<_>, Vec<_>) = parts.into_iter().map(|(_, l, d)| (l, d)).unzip();
+            Ok((ty, Layout::Tuple(layouts), presk_data::Value::Tuple(values)))
+        }
+        other => Err(format!("a result of kind {} has no data type: --out writes reals, indices and tuples of them", other.kind())),
     }
 }
 
@@ -4058,7 +4148,13 @@ fn export(file: &Path, mode: ExportMode, out: &Path, shapes: Option<&str>, stack
         // the key and turns the `training` switch on (D54).
         let osig = prog.function(run.objective);
         let key = matches!(typed.param_ty.get(&(run.objective, 1)).cloned().or_else(|| osig.params.get(1).and_then(|p| p.ty.clone())), Some(presk_types::ty::Ty::Key));
-        let rand = osig.effects.iter().any(|e| e == "Rand");
+        // A `batch_norm` the objective reaches takes the switch too (D224).
+        let rand = osig.effects.iter().any(|e| e == "Rand") || presk_export_pytorch::training_fns(&prog, &typed).contains(&run.objective);
+        let sgd = (run.optimizer == "sgd").then(|| {
+            let g = presk_core::lower::optim::Sgd::from_items(&items);
+            presk_export_pytorch::SgdSpec { momentum: g.momentum, weight_decay: g.weight_decay, nesterov: g.nesterov }
+        });
+        let states = !prog.state_paths(&run.model).is_empty();
         let spec = presk_export_pytorch::TrainSpec {
             source: file.display().to_string(),
             model_stem: presk_export_pytorch::stem(&prog, prog.module(*def).unit),
@@ -4082,6 +4178,8 @@ fn export(file: &Path, mode: ExportMode, out: &Path, shapes: Option<&str>, stack
             checkpoint_dir: run.checkpoint.as_ref().map(|(_, d)| d.clone()),
             key,
             rand,
+            sgd: sgd.clone(),
+            states,
             dims: by_name.iter().map(|(n, v)| (n.clone(), *v)).collect(),
             comments: vec![format!("The `parallel` and `precision` clauses are reproduced as comments in {}.py.", presk_export_pytorch::stem(&prog, prog.main))],
         };
@@ -4113,7 +4211,7 @@ fn export(file: &Path, mode: ExportMode, out: &Path, shapes: Option<&str>, stack
             if has_errors(&diags) {
                 return ExitCode::from(1);
             }
-            let topts = presk_train::TrainOptions { data: None, steps: Some(k), epochs: None, seed, bits: 256, realize: presk_rt::Realization::uniform(presk_rt::Dtype::F64), ckpt: None, checkpoints: false };
+            let topts = presk_train::TrainOptions { data: None, steps: Some(k), epochs: None, seed, bits: 256, realize: presk_rt::Realization::uniform(presk_rt::Dtype::F64), ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
             let fns = match presk_train::prepare_training_as(&mut core, &prog, &typed, ad_options(true)) {
                 Ok(f) => f,
                 Err(e) => {
@@ -4163,7 +4261,7 @@ fn export(file: &Path, mode: ExportMode, out: &Path, shapes: Option<&str>, stack
                 function: None,
                 theta_modules: vec![],
                 optimizer: None,
-                train: Some(presk_export_pytorch::TrainConformance { k, ctor, objective: spec.objective.clone(), key: spec.key, rtol: 1e-6, atol: 1e-9 }),
+                train: Some(presk_export_pytorch::TrainConformance { k, ctor, objective: spec.objective.clone(), key: spec.key, rtol: 1e-6, atol: 1e-9, sgd: spec.sgd.clone(), states: spec.states, training: spec.rand && !spec.key }),
                 graph: false,
                 inputs: vec!["θ".into()],
                 seed,
@@ -4181,12 +4279,15 @@ fn export(file: &Path, mode: ExportMode, out: &Path, shapes: Option<&str>, stack
         }
     }
     // Conformance data: run the interpreter on the entry and write the test.
+    // The exported program computes the entry's inference reading, so the
+    // expected values are the inference reading's: `dropout` the identity,
+    // `batch_norm` over its states (D224).
     if let Some(entry) = conformance_entry {
         let dims = match parse_dims(dims) {
             Ok(d) => d,
             Err(c) => return c,
         };
-        let (mut core, diags) = presk_core::lower(&prog, &typed);
+        let (mut core, diags) = presk_core::lower::lower_with(&prog, &typed, &presk_core::lower::Options { unroll_stack: false, mode: presk_core::inference::Mode::Inference });
         eprint!("{}", render_all(&diags, &sm, color()));
         // No realization: the groups kept, as by default.
         let diags = differentiate(&mut core, true);
@@ -4287,7 +4388,11 @@ fn export(file: &Path, mode: ExportMode, out: &Path, shapes: Option<&str>, stack
                         presk_core::lower::optim::Schedule::Linear { warmup } => ("linear".to_string(), warmup),
                         presk_core::lower::optim::Schedule::Cosine { warmup } => ("cosine".to_string(), warmup),
                     };
-                    optimizer = Some(presk_export_pytorch::OptimizerConformance { ctor: ctor(*def, args), lr: o.lr, betas: (o.beta1, o.beta2), eps: o.eps, weight_decay: o.weight_decay, grad_clip: o.grad_clip, schedule });
+                    let sgd = (name == "sgd").then(|| {
+                        let g = presk_core::lower::optim::Sgd::from_items(items);
+                        presk_export_pytorch::SgdSpec { momentum: g.momentum, weight_decay: g.weight_decay, nesterov: g.nesterov }
+                    });
+                    optimizer = Some(presk_export_pytorch::OptimizerConformance { ctor: ctor(*def, args), lr: o.lr, betas: (o.beta1, o.beta2), eps: o.eps, weight_decay: o.weight_decay, grad_clip: o.grad_clip, schedule, sgd });
                 }
                 (None, None)
             }

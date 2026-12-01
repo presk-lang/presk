@@ -12,6 +12,7 @@ pub mod inference;
 pub mod ir;
 pub mod lower;
 pub mod pretty;
+pub mod state;
 pub mod verify;
 
 pub use analysis::{Analysis, analyze};

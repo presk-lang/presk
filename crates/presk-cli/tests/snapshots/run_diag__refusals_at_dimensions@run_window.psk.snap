@@ -1,0 +1,7 @@
+---
+source: crates/presk-cli/tests/run_diag.rs
+expression: snap
+input_file: examples/tests/diag/run_window.psk
+---
+$ presk run examples/tests/diag/run_window.psk --entry energy --dim B=2 --dim T=0
+[E7001] Error: static assertion violated: `T >= 1` is false for T = 0

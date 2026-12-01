@@ -63,7 +63,7 @@ fn expr_ops(e: &Expr) -> f64 {
             };
             own + expr_ops(a)
         }
-        Expr::Cmp(_, a, b) => 1.0 + expr_ops(a) + expr_ops(b),
+        Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) => 1.0 + expr_ops(a) + expr_ops(b),
         Expr::Select(c, a, b) => 1.0 + expr_ops(c) + expr_ops(a) + expr_ops(b),
         Expr::ToF(a) | Expr::ToI(a) => expr_ops(a),
     }
@@ -105,7 +105,7 @@ pub fn kernel_loads(k: &Kernel) -> f64 {
             Expr::Load(_, ix) | Expr::LoadI(_, ix) | Expr::VLoad(_, ix) => 1.0 + ix.iter().map(expr).sum::<f64>(),
             Expr::F(_) | Expr::I(_) | Expr::Iv(_) | Expr::Sv(_) | Expr::Si(_) | Expr::Vv(_) => 0.0,
             Expr::VSplat(a) | Expr::Un(_, a) | Expr::ToF(a) | Expr::ToI(a) => expr(a),
-            Expr::VBin(_, a, b) | Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => expr(a) + expr(b),
+            Expr::VBin(_, a, b) | Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) => expr(a) + expr(b),
             Expr::Select(c, a, b) => expr(c) + expr(a) + expr(b),
         }
     }
@@ -412,7 +412,7 @@ fn pressure(stmts: &[Stmt], trips: f64) -> (usize, f64) {
             Expr::Vv(v) => {
                 out.insert((true, *v));
             }
-            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::VBin(_, a, b) => {
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) | Expr::VBin(_, a, b) => {
                 vars(a, out);
                 vars(b, out);
             }
@@ -511,7 +511,7 @@ fn accesses(stmts: &[Stmt], buf: usize, lanes: usize, out: &mut Vec<(Vec<Expr>, 
                     out.push((ix.clone(), lanes));
                 }
             }
-            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::VBin(_, a, b) => {
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) | Expr::VBin(_, a, b) => {
                 expr(a, buf, lanes, out);
                 expr(b, buf, lanes, out);
             }

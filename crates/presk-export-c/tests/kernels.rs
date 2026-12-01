@@ -2,7 +2,7 @@
 //! C, compiled with the export's flags and `-Wall -Wextra -Werror`, run on
 //! the inputs the native backend's kernels get, gives the native backend's
 //! bits on
-//! - the 47 primitive cases of `presk-kernel/tests/conformance.rs`, in
+//! - the 58 primitive cases of `presk-kernel/tests/conformance.rs`, in
 //!   `f64`, `f32` and `bf16`, and since plan 0.18.2 step 3 (D217) in
 //!   binary16 and `e8m15`, stored as their codes and computed in `float`,
 //!   scalar and at each type's natural lane width;
@@ -194,6 +194,24 @@ fn primitive_cases() -> Vec<(presk_core::PrimOp, Vec<IValue>)> {
         (PrimOp::Slice { axis: "seq".into(), lo: presk_types::dim::DimExpr::nat(0), hi: presk_types::dim::DimExpr::nat(3) }, vec![ids.clone()]),
         (PrimOp::SliceVjp { axis: "seq".into(), lo: presk_types::dim::DimExpr::nat(1), hi: presk_types::dim::DimExpr::nat(3) }, vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("model"), 4)], 16)]),
         (PrimOp::Concat { axis: "seq".into() }, vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("model"), 4)], 17)]),
+        // plan 0.19.0 step 1 (D222): a window, strided and padded on both
+        // sides, one dilated and padded after the axis alone, and the
+        // overlap-add, its adjoint.
+        (PrimOp::Window(win("seq", "k", 2, 2, 1, (1, 1))), vec![sm.clone()]),
+        (PrimOp::Window(win("model", "k", 3, 1, 2, (0, 1))), vec![sm.clone()]),
+        (PrimOp::WindowVjp(win("seq", "k", 2, 2, 1, (1, 1))), vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("k"), 2), ax(Some("model"), 4)], 18)]),
+        (PrimOp::WindowVjp(win("model", "k", 2, 1, 1, (1, 1))), vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 3), ax(Some("model"), 5), ax(Some("k"), 2)], 19)]),
+        // plan 0.19.0 step 2 (D223): a max and a min over an axis, plain
+        // and over a mask, the indicators of their positions, `repeat`, and
+        // a mask's window, `false` in its padding. The mask's rows along
+        // `model` each allow a position.
+        (PrimOp::MaxAxis { axis: "model".into() }, vec![sm.clone()]),
+        (PrimOp::MinAxis { axis: "seq".into() }, vec![sm.clone()]),
+        (PrimOp::MaxAxis { axis: "model".into() }, vec![sm.clone(), idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
+        (PrimOp::MaxIndicator { axis: "seq".into() }, vec![sm.clone()]),
+        (PrimOp::MinIndicator { axis: "model".into() }, vec![sm.clone(), idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
+        (PrimOp::Repeat { axis: "seq".into(), n: 2 }, vec![sm.clone()]),
+        (PrimOp::Window(win("seq", "k", 2, 1, 1, (1, 0))), vec![idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
         (PrimOp::SplitHeads { h: 2, hd: 2 }, vec![sm.clone()]),
         (PrimOp::MergeHeads { h: 2, hd: 2 }, vec![q.clone()]),
         (PrimOp::SumTo, vec![x.clone(), row.clone()]),
@@ -240,7 +258,7 @@ fn cases() -> &'static [(presk_core::PrimOp, Vec<IValue>)] {
 fn the_primitives_are_bit_identical_to_the_native_backend() {
     let started = Instant::now();
     let (prog, core) = prepare("examples/spec/mlp/mlp.psk", &[]);
-    assert_eq!(cases().len(), 47);
+    assert_eq!(cases().len(), 58);
     let (runs, kernels) = primitive_runs(&prog, &core, cases());
     let lib = Arc::new(CLib::build("primitives", &kernels));
     let mut compared = 0usize;
@@ -698,4 +716,11 @@ fn hand_written_kernels_are_bit_identical_to_the_native_backend() {
             assert!(bits(&got) == bits(&want), "{} ({partition:?}): C {got:?}, native {want:?}", k.name);
         }
     }
+}
+
+/// A window of numbers (D222): `axis`, the new axis `off` of `k`, the
+/// stride, the dilation and the padding.
+fn win(axis: &str, off: &str, k: u64, stride: u64, dilation: u64, pad: (u64, u64)) -> presk_core::ir::Window {
+    use presk_types::dim::DimExpr;
+    presk_core::ir::Window { axis: axis.into(), off: off.into(), k: DimExpr::nat(k), stride, dilation, pad: (DimExpr::nat(pad.0), DimExpr::nat(pad.1)) }
 }

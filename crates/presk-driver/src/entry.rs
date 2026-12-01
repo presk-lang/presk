@@ -82,11 +82,17 @@ pub fn entry_args(core: &presk_core::Program, prog: &ElabProgram, opts: &presk_i
 /// the same values. `described` is what
 /// [`presk_interp::run::prepare_run_given_params`] gives.
 pub fn read_given_params(core: &presk_core::Program, prog: &ElabProgram, described: &presk_interp::run::Shaped, weights: &Path) -> presk_rt::Result<presk_rt::Value> {
+    read_given_params_stored(core, prog, described, weights, &Default::default())
+}
+
+/// [`read_given_params`], the parameters `stored` gives the type their file
+/// holds them in read in it ([`presk_rt::load_params_stored`]).
+pub fn read_given_params_stored(core: &presk_core::Program, prog: &ElabProgram, described: &presk_interp::run::Shaped, weights: &Path, stored: &std::collections::BTreeMap<String, presk_rt::Dtype>) -> presk_rt::Result<presk_rt::Value> {
     let presk_interp::run::Shaped::Params { init, dims, key } = described else {
         return presk_rt::err("E7001", "the entry's first argument is not a module's parameters");
     };
     let template = crate::layout::params_zeros(core, prog, *init, dims, key)?;
-    presk_rt::load_params(weights, &template)
+    presk_rt::load_params_stored(weights, &template, stored)
 }
 
 /// A run's error as a diagnostic, at the binding it was evaluating; an entry

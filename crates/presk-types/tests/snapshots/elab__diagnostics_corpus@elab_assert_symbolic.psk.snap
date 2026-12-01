@@ -3,10 +3,12 @@ source: crates/presk-types/tests/elab.rs
 expression: "render_all(&diags, &sm, false)"
 input_file: examples/tests/diag/elab_assert_symbolic.psk
 ---
-[E1004] Error: static assertion fails: T % 2 == 0
-   ,-[ examples/tests/diag/elab_assert_symbolic.psk:4:1 ]
+[E1004] Error: static assertion contradicts the facts: T >= 2048
+   ,-[ examples/tests/diag/elab_assert_symbolic.psk:8:1 ]
    |
- 4 | static assert T % 2 == 0
-   | ^^^^^^^^^^^^|^^^^^^^^^^^  
-   |             `------------- fails for T = 1
+ 8 | static assert T >= 2048
+   | ^^^^^^^^^^^|^^^^^^^^^^^  
+   |            `------------- no value the file's bounds and assertions allow satisfies it
+   | 
+   | Note: an assertion on a symbolic dimension is a fact of its file, and the facts of a file must have a solution
 ---'

@@ -60,6 +60,10 @@ pub fn pretty_let(f: &Func, l: &crate::ir::Let, prog: &Program, elab: &ElabProgr
             let word = if matches!(op, PrimOp::Slice { .. }) { "slice" } else { "slice_vjp" };
             format!("{word} {axis}: {}..{} {}", lo.display(&*n.dim), hi.display(&*n.dim), args(a))
         }
+        Rhs::Prim { op: op @ (PrimOp::Window(w) | PrimOp::WindowVjp(w)), args: a } => {
+            let word = if matches!(op, PrimOp::Window(_)) { "window" } else { "window_vjp" };
+            format!("{word} {} {}", crate::ir::show_window(w, &|d| d.display(&*n.dim)), args(a))
+        }
         Rhs::Prim { op, args: a } => if a.is_empty() { op.name() } else { format!("{} {}", op.name(), args(a)) },
         Rhs::Call { f: callee, dim_args, args: a } => {
             let d: Vec<String> = dim_args.iter().map(|(k, e)| format!("{} = {}", elab.dim_name(*k), e.display(&*n.dim))).collect();

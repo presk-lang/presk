@@ -116,6 +116,10 @@ pub fn params_zeros(core: &presk_core::Program, prog: &presk_types::elab::ElabPr
     let realize = presk_rt::Realization::uniform(presk_rt::Dtype::F64);
     let mut b = presk_kernel::KernelBackend::with_exec(core, prog, &realize, Box::new(NoRun));
     b.default_layout.lanes = None;
+    // Zeros, not the initializer's draws, which the host would make in full
+    // (plan 0.19.0 step 6, D227: Llama 3.1 8B's 8·10⁹ normal draws, 64 GB
+    // in `f64`, for a tree only its shape is read from).
+    b.draws = false;
     let p = presk_rt::Backend::prepare(&mut b, init, dims, &realize)?;
     presk_rt::Backend::call(&mut b, &p, vec![presk_rt::Value::Key(key.clone())])
 }
@@ -151,9 +155,13 @@ pub fn capture_as(file: &Path, entry: &str, dims: &[String], consts: &[String], 
     let mut b = match mode {
         Capture::Run => presk_cranelift::native_backend(&core, &prog, realize).map_err(|e| fail(run_diag(e.code, e.message, e.span)))?,
         Capture::Shapes => {
-            // The native backend's defaults, its executor aside.
+            // The native backend's defaults, its executor aside. It draws
+            // nothing: the launches depend on shapes alone, and the
+            // initializer's draws were the model's size in `f64` (plan
+            // 0.19.0 step 6, D227: five minutes and 67 GB for Llama 3.1 8B).
             let mut b = presk_kernel::KernelBackend::with_exec(&core, &prog, realize, Box::new(NoRun));
             b.default_layout.lanes = None;
+            b.draws = false;
             b
         }
     };
@@ -162,7 +170,7 @@ pub fn capture_as(file: &Path, entry: &str, dims: &[String], consts: &[String], 
     let (func, fdims, args) = if mode == Capture::Shapes && realize.quant.is_empty() {
         let (func, fdims, shaped) = presk_interp::run::prepare_shapes(&core, &prog, &opts).map_err(|e| fail(interp_diag(e)))?;
         let mut args = shaped.iter().map(|(_, s)| zeros(&mut b, realize, s)).collect::<presk_rt::Result<Vec<_>>>().map_err(|e| fail(run_diag(e.code, e.message, e.span)))?;
-        realize.store_params(&mut args).map_err(|e| fail(run_diag(e.code, e.message, e.span)))?;
+        realize.store_params_as_zeros(&mut args).map_err(|e| fail(run_diag(e.code, e.message, e.span)))?;
         (func, fdims, args)
     } else {
         let (func, fdims, inputs) = presk_interp::run::prepare_run(&core, &prog, &opts).map_err(|e| fail(interp_diag(e)))?;
@@ -507,7 +515,7 @@ fn listed(core: &presk_core::Program, prog: &presk_types::elab::ElabProgram, ent
         let mut init = presk_kernel::KernelBackend::with_exec(core, prog, realize, Box::new(NoRun));
         init.draws = false;
         let mut args = shaped.iter().map(|(_, s)| zeros(&mut init, realize, s)).collect::<presk_rt::Result<Vec<_>>>()?;
-        realize.store_params(&mut args)?;
+        realize.store_params_as_zeros(&mut args)?;
         (func, fdims, args, shaped.iter().map(|(n, _)| n.clone()).collect::<Vec<String>>())
     } else {
         let (func, fdims, inputs) = presk_interp::run::prepare_run(core, prog, &opts)?;
@@ -558,7 +566,7 @@ pub fn step_with_host(core: &presk_core::Program, prog: &presk_types::elab::Elab
     let mut init = presk_kernel::KernelBackend::with_exec(core, prog, realize, Box::new(NoRun));
     init.draws = false;
     let mut args = shaped.iter().map(|(_, s)| zeros(&mut init, realize, s)).collect::<presk_rt::Result<Vec<_>>>()?;
-    realize.store_params(&mut args)?;
+    realize.store_params_as_zeros(&mut args)?;
     let mut names: Vec<String> = shaped.iter().map(|(n, _)| n.clone()).collect();
     let mut b = presk_kernel::KernelBackend::with_exec(core, prog, realize, Box::new(NoRun));
     b.draws = false;

@@ -1,0 +1,16 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_window_symbolic.psk
+---
+[E2017] Error: the window has no position: `k: 5` does not fit in an axis of length `T`
+   ,-[ examples/tests/diag/shape_window_symbolic.psk:7:47 ]
+   |
+ 7 | fn smooth(x : ℝ[t: T]) -> ℝ[t: T - 2, k: 5] = window(axis t, k: 5, pad = (1, 1), x)
+   |                                               ^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^  
+   |                                                                 `-------------------- the dilated window spans 5, the padded axis T + 2, which fails for T = 0
+   | 
+   | Help: state it before the function: `static assert T >= 3`
+   | 
+   | Note: a window has a position when N + p0 + p1 ≥ d·(K − 1) + 1
+---'

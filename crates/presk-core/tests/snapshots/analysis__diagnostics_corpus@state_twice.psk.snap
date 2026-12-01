@@ -1,0 +1,23 @@
+---
+source: crates/presk-core/tests/analysis.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/state_twice.psk
+---
+[E5003] Error: the state `norm.mean` is updated twice in one evaluation
+    ,-[ examples/tests/diag/state_twice.psk:19:60 ]
+    |
+ 19 |   fn apply(x : ℝ[batch: B, ch: 4]) -> ℝ[batch: B, ch: 4] = norm.apply(relu(norm.apply(x)))
+    |                                                            ^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^  
+    |                                                                           `----------------- in `Net.apply`, which the training run's objective reaches
+    | 
+    | Note: a training run carries a module's states from the function that writes them up to its objective, through calls of module functions on their trees
+----'
+[E5003] Error: the state `norm.var` is updated twice in one evaluation
+    ,-[ examples/tests/diag/state_twice.psk:19:60 ]
+    |
+ 19 |   fn apply(x : ℝ[batch: B, ch: 4]) -> ℝ[batch: B, ch: 4] = norm.apply(relu(norm.apply(x)))
+    |                                                            ^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^  
+    |                                                                           `----------------- in `Net.apply`, which the training run's objective reaches
+    | 
+    | Note: a training run carries a module's states from the function that writes them up to its objective, through calls of module functions on their trees
+----'

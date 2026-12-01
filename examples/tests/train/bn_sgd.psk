@@ -1,0 +1,50 @@
+-- bn_sgd.psk — the regression of `mlp_regression.psk` through a hidden
+-- layer normalized by `batch_norm`, trained by `optimizer sgd` with
+-- momentum and weight decay (plan 0.19.0 step 3, D224). A training run
+-- normalizes each batch by its own statistics and updates the running ones,
+-- the states `mean` and `var`, which every other evaluation reads.
+dim B
+
+module BatchNorm{C : dim} {
+  param weight : ℝ[ch: C] init = ones
+  param bias   : ℝ[ch: C] init = zeros
+  state mean   : ℝ[ch: C] init = zeros
+  state var    : ℝ[ch: C] init = ones
+
+  fn apply(x : ℝ[batch: B, ch: C]) -> ℝ[batch: B, ch: C] =
+    batch_norm(axis ch, x, weight, bias, mean, var, momentum = 0.1, eps = 1e-5)
+}
+
+module Reg {
+  param w1 : ℝ[ch: 8, in: 2] init = normal(std = 0.5)
+  use bn   : BatchNorm{8}
+  param w2 : ℝ[ch: 8, out: 1] init = normal(std = 0.5)
+  param b2 : ℝ[out: 1]
+
+  fn apply(x : ℝ[batch: B, in: 2]) -> ℝ[batch: B, out: 1] =
+    let h = ein[batch, ch](x * w1)
+    ein[batch, out](relu(bn.apply(h)) * w2) + b2
+}
+
+fn loss(θ : params Reg, batch : (ℝ[batch: B, 2], ℝ[batch: B, 1])) -> ℝ[] =
+  let (x, y) = batch
+  mean((Reg.apply(θ, x) - y)^2)
+
+optimizer sgd {
+  lr           : f64 = 0.05
+  momentum     : f64 = 0.9
+  weight_decay : f64 = 5e-4
+}
+
+training run {
+  model     = Reg
+  objective = loss
+  optimizer = sgd
+  data      = stream "reg.psk.d" |> shuffle(seed = 7) |> batch(B = 16)
+  epochs    : nat = 4
+}
+
+-- The gradient as every evaluation but a training run's reads it: over the
+-- running statistics, which it does not reach.
+fn loss_grad(θ : params Reg, batch : (ℝ[batch: B, 2], ℝ[batch: B, 1])) -> params Reg =
+  grad(λ θ. loss(θ, batch))(θ)

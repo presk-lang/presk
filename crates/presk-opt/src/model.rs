@@ -126,9 +126,14 @@ fn prim_work_bytes(op: &PrimOp, ch: &[Id], elems: &dyn Fn(Id) -> f64, ty_of: &dy
             2.0 * lens.values().product::<f64>().max(n_out)
         }
         SumAll | MeanAll | Sum { .. } | Mean { .. } | SumTo | SumSquares => in0.max(n_out),
+        // A max over an axis reads its operand once (D223); the indicator of
+        // its position reads it and writes as many.
+        MaxAxis { .. } | MinAxis { .. } | MaxIndicator { .. } | MinIndicator { .. } => in0.max(n_out),
         Softmax { .. } => (TRANSCENDENTAL + 3.0) * n_out,
         CrossEntropy | CrossEntropyVjp => (TRANSCENDENTAL + 3.0) * in0,
-        Embed | OneHot | EmbedVjp | MeanVjp { .. } | BroadcastLike | ScatterIndex { .. } | SliceVjp { .. } | Concat { .. } | ScatterParams { .. } | SetSlice => n_out,
+        Embed | OneHot | EmbedVjp | MeanVjp { .. } | BroadcastLike | ScatterIndex { .. } | SliceVjp { .. } | Concat { .. } | Window(_) | Repeat { .. } | ScatterParams { .. } | SetSlice => n_out,
+        // A window's adjoint reads every element of its cotangent (D222).
+        WindowVjp(_) => ch.get(1).map_or(n_out, |c| elems(*c)),
         Argmax => in0,
         // `(key, logits)`: the logits' elements.
         Sample => ch.get(1).map_or(0.0, |c| elems(*c)),

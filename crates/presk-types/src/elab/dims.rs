@@ -3,9 +3,9 @@
 use presk_syntax::ast::{self, BinOp, Expr, Lit, UnOp};
 use presk_syntax::{Diagnostic, Span};
 
-use super::{ConstDef, DimOrigin, Elaborator, Scope, UnitId};
+use super::{Asserted, Assumption, ConstDef, DimOrigin, Elaborator, Scope, UnitId};
 use crate::dim::{DimExpr, DimVar};
-use crate::presburger::{Constraint, Validity, display_assignment, entails};
+use crate::presburger::{Constraint, Validity, contradicts, display_assignment, entails};
 
 /// What a name in a dimension position may resolve to.
 pub(crate) enum DimName {
@@ -201,33 +201,53 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Check a `static assert`; a symbolic assertion that holds is added to
-    /// the facts. Returns whether it was discharged.
-    pub(crate) fn static_assert(&mut self, unit: UnitId, cond: &Expr, span: Span) -> bool {
-        let scope = Scope { unit, locals: vec![] };
-        let Some(c) = self.assert_constraint(&scope, cond) else { return false };
+    /// Check a `static assert`. One that mentions no symbolic dimension must
+    /// hold. One that does is a fact of its file: added to the facts when
+    /// they entail it, and otherwise assumed, recorded in
+    /// [`ElabProgram::assumed`] as an obligation at every call that replaces
+    /// its dimensions and at the run's dimensions, unless the facts entail
+    /// its negation (the reference's requirement "Static assertions"; plan
+    /// 0.19.0 step 1, D222: until then it was refused unless entailed).
+    pub(crate) fn static_assert(&mut self, unit: UnitId, cond: &Expr, span: Span) -> Asserted {
+        self.static_assert_in(unit, &[], None, cond, span)
+    }
+
+    /// [`Self::static_assert`] with `locals` in scope: a module's
+    /// assertion on its type parameters (plan 0.19.0 step 3, D224), a fact
+    /// of the module whose obligation is at every call that instantiates
+    /// them, as a file's is at every call that replaces its dimensions.
+    pub(crate) fn static_assert_in(&mut self, unit: UnitId, locals: &[&super::Locals], module: Option<String>, cond: &Expr, span: Span) -> Asserted {
+        let scope = Scope { unit, locals: locals.to_vec() };
+        let Some(c) = self.assert_constraint(&scope, cond) else { return Asserted::Failed };
+        let text = self.sm.slice(span).trim_start_matches("static assert").trim().to_string();
+        let symbolic = !c.vars().is_empty();
         match entails(&self.prog.facts, &c) {
             Validity::Valid => {
-                if !c.vars().is_empty() {
+                if symbolic {
                     self.prog.facts.push(c);
                 }
-                true
+                Asserted::Proved
             }
-            Validity::Invalid(a) => {
-                let values = display_assignment(&a, &c, &|v| self.prog.dim_name(v));
-                let text = self.sm.slice(span).trim_start_matches("static assert").trim().to_string();
-                let mut d = Diagnostic::error("E1004", format!("static assertion fails: {text}"));
-                d = if values.is_empty() {
-                    d.label(span, format!("`{text}` is false with the constants of this file"))
-                } else {
-                    d.label(span, format!("fails for {values}"))
-                };
-                self.error(d);
-                false
+            Validity::Invalid(_) if !symbolic => {
+                self.error(Diagnostic::error("E1004", format!("static assertion fails: {text}")).label(span, format!("`{text}` is false with the constants of this file")));
+                Asserted::Failed
             }
-            Validity::Unknown => {
+            Validity::Unknown if !symbolic => {
                 self.error(Diagnostic::error("E1004", "static assertion cannot be proved").label(span, "the decision procedure gives up on this assertion").note("supported forms: `a == b`, `a <= b`, `a < b`, `a >= b`, `a > b`, `a % k == 0` with `k` a positive constant"));
-                false
+                Asserted::Failed
+            }
+            _ if contradicts(&self.prog.facts, &c) => {
+                self.error(
+                    Diagnostic::error("E1004", format!("static assertion contradicts the facts: {text}"))
+                        .label(span, "no value the file's bounds and assertions allow satisfies it")
+                        .note("an assertion on a symbolic dimension is a fact of its file, and the facts of a file must have a solution"),
+                );
+                Asserted::Failed
+            }
+            _ => {
+                self.prog.assumed.push(Assumption { unit, fact: c.clone(), span, text, module });
+                self.prog.facts.push(c);
+                Asserted::Assumed
             }
         }
     }

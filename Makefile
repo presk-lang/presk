@@ -49,6 +49,8 @@
 #   make sr5              SR5 of the short runs, on D200's timers, alone on the machine: D190's five serving rows of Llama 3.2 1B split into compiling, computing and the rest (SR5a, with SR5-0: D190's tokens and its elapsed times within 2 %), and the Llama 2 decoder block at the 7B width in 20 processes of `presk bench --host-profile --launches`, the two modes looked for (SR5b), into out/sr5-0.17.2/report.md (D201; needs D190's outputs and V5's realizations)
 #   make machine-types    MT5 and MT6 of plan 0.18.0: the course GPT's logits at D = 64 solved in a machine's types at ε*(10⁻¹), ε*(10⁻²) and ε*(10⁻³) (TARGET=FILE, a target description; the realization, or the one of smallest gap where none is inside) with its accumulator read three ways on the same contractions, and at ε*(10⁻³) with binary16 and the 16-bit-significand float on the menu against D170's solve, every realization judged on the Code civil's 461 held-out windows on the kernel interpreter, into out/machine-types/report.md (D209; needs make margins' and D170's outputs; nothing timed)
 #   make fc-rows          FC4, FC5, FC6's cost and FC7 of plan 0.18.2: the course GPT's AdamW step and forward pass in binary16 against f32 on the LLVM backend (and natively, in C and in e8m15), the guard's cost in C, two certified realizations timed against all-f32 and D170's, into out/fc-rows-0.18.2/report.md (D219; experiments/fc_rows.sh, its phases solve, calib, prep, time, report; alone on falicon, about half an hour after the solve, three hours on the A725 cores)
+#   make cb5              CB5 of plan 0.19.0: one input of each core benchmark (ResNet-50, YOLO11-L, BERT-large's span logits, Llama 3.1 8B's block 0, Whisper Large v3's encoder and decoder) through the exact reference at 128 bits, its envelope and exact result from one run (presk calibrate --result), the f64 run's gap against presk check --precision's bound, into out/cb5/report.md (D228; experiments/cb5.sh, ROWS= a subset; needs steps 4–6's converted weights and inputs; Whisper's encoder about three days on one core and 60 GB, the rest hours)
+#   make cb6              CB6 of plan 0.19.0: ResNet-50's logits solved at ε*(1e-2) read off the exact margins of 1 000 calibration images and judged on CB4's 1 000 held-out images, against all-f32 and all-f64, into out/cb6/report.md (D228; experiments/cb6.sh, REF= the harness's inference/mlperf_resnet50/python; 2 000 exact runs of about 7 minutes on one core each, JOBS at a time)
 #   make fc3              FC3 of plan 0.18.2: D209's MT6 solve measured on the native backend, byte for byte D209's realization, gap, rows and decisions on the 461 windows (run natively), and its time against the kernel interpreter's, into out/fc3-0.18.2/report.md (D218; needs make machine-types' outputs; a quiet machine, minutes)
 #   make second-corpus    the certificate on a second text: the Code pénal (the course's container) on the Code civil's vocabulary, its first 461 windows of 256 through the Code civil's models, realizations and ε*(10⁻³) unchanged, at D = 64 and at the course constants, every realization of record judged there beside its rows on the Code civil (statements Y1 and Y2), into out/second-corpus/ (D168; needs make margins' and D163's outputs and the course GPT; network once; minutes at D = 64, about three hours at the course constants)
 #   make further-texts    the certificate on a third and a fourth text: the Code du travail and the Code de procédure pénale (the course's container), their typographic characters mapped and the rest outside the Code civil's vocabulary deleted, their first 461 windows of 256 through the Code civil's models at D = 64 and at the course constants, 0.16.1's realizations and 0.16.0's beside them (statement Z3, Y1 and Y2 per text), into out/further-<text>/ (D171; needs D170's and D163's outputs; network once; minutes at D = 64, about three hours a text at the course constants)
@@ -115,7 +117,7 @@ REMAT ?= store
 # need only parse as their Unicode forms do.
 EXAMPLES = $(shell find examples -name '*.psk' -not -path 'examples/tests/diag/*' -not -path 'examples/tests/ascii/*' -not -path 'examples/tutorial/errors/*' | LC_ALL=C sort)
 
-.PHONY: machine-types fc3 fc-rows llama3 llama3-budget reference-bits bound-depth step-plan opt-measured weights-width sr5 llamacpp venv-hf kernel-shares network-figure math-check margins widening pytorch-gap pytorch-modes precision-tuning solver-rounding off-sample spend second-corpus further-texts gappa-dot explain explain-pdf explain-manual manual-quotes gappa delta-p compile-times c-conformance llvm-conformance c-speed pytorch-baseline pytorch-decoder host-profile zig qemu llvm calibrate-ra4 ra4-small ra4 ra4-day2 ra4-check ra4-20 ra4-dev ra4-dev-frozen ra4-ablation calibrate-ra4-small ra4-f2-dry ra4-f2 ra4-f2-day2 ra4-f2-rank ra4-f2-check ra4-f1-dry ra4-f1 ra4-f1-day2 ra4-f1-rank ra4-f1-check ra4-t3-dry ra4-t3 ra4-t3-day2 ra4-t3-rank ra4-t3-check plan-check foil bert llama step-table j-step step-train curve quant-table gpt-trained precision build test check-examples run-examples export-examples venv conformance tutorial train-examples experiment experiment-gpt coverage bench sched realize opt-examples calibrate corpus corpus-gpt snap doc clean
+.PHONY: machine-types fc3 fc-rows cb5 cb6 llama3 llama3-budget reference-bits bound-depth step-plan opt-measured weights-width sr5 llamacpp venv-hf venv-yolo kernel-shares network-figure math-check margins widening pytorch-gap pytorch-modes precision-tuning solver-rounding off-sample spend second-corpus further-texts gappa-dot explain explain-pdf explain-manual manual-quotes gappa delta-p compile-times c-conformance llvm-conformance c-speed pytorch-baseline pytorch-decoder host-profile zig qemu llvm calibrate-ra4 ra4-small ra4 ra4-day2 ra4-check ra4-20 ra4-dev ra4-dev-frozen ra4-ablation calibrate-ra4-small ra4-f2-dry ra4-f2 ra4-f2-day2 ra4-f2-rank ra4-f2-check ra4-f1-dry ra4-f1 ra4-f1-day2 ra4-f1-rank ra4-f1-check ra4-t3-dry ra4-t3 ra4-t3-day2 ra4-t3-rank ra4-t3-check plan-check foil bert llama step-table j-step step-train curve quant-table gpt-trained precision build test check-examples run-examples export-examples venv conformance tutorial train-examples experiment experiment-gpt coverage bench sched realize opt-examples calibrate corpus corpus-gpt snap doc clean
 
 build:
 	$(CARGO) build --workspace
@@ -151,10 +153,33 @@ export-examples: build
 	    --conformance-entry attention3 --dim B=2 --dim T=8 -o out/rope_pt
 	$(PRESK) export examples/spec/concat/concat.psk --target pytorch --mode readable --shapes=check \
 	    --conformance-entry loss_grad --dim B=2 --dim T=8 -o out/concat_pt
+	$(PRESK) export examples/tests/data/window_grad.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry loss_grad --dim B=2 -o out/window_grad_pt
+	$(PRESK) export examples/tests/data/window_grad.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry Seq.apply --dim B=2 -o out/window_seq_pt
+	$(PRESK) export examples/tests/data/window_grad.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry Image.apply --dim B=2 -o out/window_image_pt
+	$(PRESK) export examples/tests/data/pool_grad.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry loss_grad --dim B=2 --dim T=4 -o out/pool_grad_pt
+	$(PRESK) export examples/tests/data/pool_grad.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry Pool.apply --dim B=2 --dim T=4 -o out/pool_pool_pt
+	$(PRESK) export examples/tests/data/pool_grad.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry Spp.apply --dim B=2 --dim T=4 -o out/pool_spp_pt
+	$(PRESK) export examples/tests/data/pool_grad.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry Extrema.apply --dim B=2 --dim T=4 -o out/pool_extrema_pt
+	$(PRESK) export examples/tests/train/bn_sgd.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry Reg.apply --dim B=4 -o out/bn_apply_pt
+	$(PRESK) export examples/tests/train/bn_sgd.psk --target pytorch --mode readable --shapes=check \
+	    --conformance-entry loss_grad --dim B=4 -o out/bn_grad_pt
+	$(PRESK) export examples/tests/train/bn_sgd.psk --target pytorch --mode readable \
+	    --conformance-entry sgd.step --dim B=4 -o out/sgd_pt
+	$(PRESK) export examples/tests/train/bn_sgd.psk --target pytorch --mode readable \
+	    --conformance-entry train:3 -o out/bn_trainloop_pt
 
+# OpenCV is pinned: ResNet-50's images are its resize's bytes (D225, the user's choice).
 venv:
 	uv venv .venv --python 3.12
-	uv pip install --python .venv/bin/python torch numpy pytest onnx onnxscript onnxruntime
+	uv pip install --python .venv/bin/python torch numpy pytest onnx onnxscript onnxruntime opencv-python-headless==5.1.0.95
 
 conformance: export-examples
 	@for d in out/*/; do \
@@ -295,7 +320,15 @@ train-examples: build
 # fragment can say. Both type-check; since 0.6.0 step 8 BERT-large also runs,
 # and since D104 the Llama decoder, here at tiny constants on the reference and
 # natively (`make bert` runs BERT at MLPerf's own, `make llama` the decoder at
-# Llama 2 7B's width).
+# Llama 2 7B's width). Since 0.19.0 step 4 (D225) ResNet-50 v1.5 type-checks and
+# runs one image natively, at its own sizes and initializers (its weights are
+# MLPerf's, which experiments/vision/resnet50_check.py reads). Since step 5
+# (D226) YOLO11-L type-checks and runs a 64 x 96 image natively, and Whisper
+# Large v3 type-checks (one window is minutes on one core: its runs are
+# experiments/speech/whisper_check.py's, on its weights). Since step 6 (D227)
+# BERT-large on SQuAD type-checks with its fine-tuning (bert_squad.psk, which
+# imports bert.psk and so runs at bert.psk's constants only), and Llama 3.1 8B
+# type-checks and runs at tiny constants on the reference and natively.
 BERT_TINY = --const V=100 --const D=32 --const H=2 --const L=2 --dim B=2 --dim T=16
 LLAMA_TINY = --const V=100 --const D=32 --const H=2 --const G=2 --const FF=64 --const L=2 --dim B=2 --dim T=16
 coverage: build
@@ -307,6 +340,15 @@ coverage: build
 	$(PRESK) run examples/coverage/llama.psk --entry Llama.apply $(LLAMA_TINY) --backend native --realize f32 --digits 6 | cut -c1-120
 	$(PRESK) run examples/coverage/llama.psk --entry loss $(LLAMA_TINY) --bits 128 --digits 17
 	$(PRESK) run examples/coverage/llama.psk --entry loss $(LLAMA_TINY) --backend native --realize f64 --digits 17
+	$(PRESK) check examples/coverage/resnet50.psk --summary | head -12
+	$(PRESK) run examples/coverage/resnet50.psk --entry ResNet50.apply --dim B=1 --backend native --realize f32 --digits 6 | cut -c1-120
+	$(PRESK) check examples/coverage/yolo11.psk --summary | head -12
+	$(PRESK) run examples/coverage/yolo11.psk --entry detect --const HN=2 --const WN=3 --dim B=1 --backend native --realize f32 --digits 6 | cut -c1-120
+	$(PRESK) check examples/coverage/whisper.psk --summary | head -12
+	$(PRESK) check examples/coverage/bert_squad.psk --summary | head -12
+	$(PRESK) check examples/coverage/llama31.psk --summary | head -12
+	$(PRESK) run examples/coverage/llama31.psk --entry logits $(LLAMA_TINY) --bits 128 --digits 6 | cut -c1-120
+	$(PRESK) run examples/coverage/llama31.psk --entry greedy $(LLAMA_TINY) --backend native --realize f32 | cut -c1-120
 
 # The three experiments of the manual's `experiments` chapter (needs `make venv`).
 # The third trains the course GPT against PyTorch on the same model and data:
@@ -462,12 +504,23 @@ llamacpp:
 
 # transformers in a venv of its own, for RW2 (D180): torch on the CPU and
 # transformers' Llama, which the comparison patches to compute in float64;
-# pyarrow reads WikiText-2's Parquet files (plan 0.17.1, D185).
+# pyarrow reads WikiText-2's Parquet files (plan 0.17.1, D185); six is what
+# MLPerf BERT's create_squad_data.py imports (plan 0.19.0 step 6, D227).
 venv-hf: .venv-hf/bin/python
 .venv-hf/bin/python:
 	python3 -m venv .venv-hf
 	.venv-hf/bin/pip install -q torch==2.14.0 --index-url https://download.pytorch.org/whl/cpu
-	.venv-hf/bin/pip install -q transformers==5.21.0 safetensors==0.8.0 pyarrow==26.0.1
+	.venv-hf/bin/pip install -q transformers==5.21.0 safetensors==0.8.0 pyarrow==26.0.1 six==1.17.0
+
+# Ultralytics in a venv of its own, for YOLO11-L's checks (plan 0.19.0 step 5,
+# D226): its library and its weights are AGPL-3.0, read by
+# experiments/vision/yolo11_check.py and never copied into presk; torch on the
+# CPU, torchvision for its NMS, pycocotools for MLPerf's mAP.
+venv-yolo: .venv-yolo/bin/python
+.venv-yolo/bin/python:
+	python3 -m venv .venv-yolo
+	.venv-yolo/bin/pip install -q torch==2.14.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
+	.venv-yolo/bin/pip install -q ultralytics==8.4.216 pycocotools==2.0.11
 
 # A budget on one training step's update (plan 0.6.0 step 7b, D52): the gap
 # table at D = 64 (needs `make gpt-trained` and out/gpt_prof.json), statement
@@ -1184,6 +1237,20 @@ fc-rows:
 	$(CARGO) build --release -p presk
 	experiments/fc_rows.sh all
 
+# Statements CB5 and CB6 (plan 0.19.0 step 7, D228): one input of each core
+# benchmark through the exact reference, and ResNet-50's logits solved at
+# ε*(1e-2) from the exact margins; experiments/cb5.sh and cb6.sh say what each
+# row runs and how (needs steps 4–6's weights and inputs).
+ROWS ?= resnet50 yolo11 bert llama31-block whisper-encoder whisper-decoder
+cb5:
+	$(CARGO) build --release -p presk
+	experiments/cb5.sh inputs
+	experiments/cb5.sh $(ROWS)
+	experiments/cb5.sh report
+cb6:
+	$(CARGO) build --release -p presk
+	experiments/cb6.sh all
+
 # Three ways to spend the budget, judged out of sample (plan 0.16.0 step 4,
 # D161): --estimate rss, --narrow measured --margin k and --narrow heldout.
 spend:
@@ -1318,7 +1385,8 @@ explain-pdf:
 # into out/math/. Nothing timed, any machine with TeX Live.
 MATH_FILES = examples/tutorial/07_train.psk examples/tutorial/03_attention.psk examples/tutorial/04_grad.psk \
              examples/spec/mlp/mlp.psk examples/spec/layernorm/layernorm.psk examples/spec/minigpt/minigpt.psk \
-             examples/corpus/nlp/05_gpt.psk
+             examples/corpus/nlp/05_gpt.psk examples/tests/data/window_grad.psk \
+             examples/tests/data/pool_grad.psk examples/tests/train/bn_sgd.psk
 math-check: build
 	@mkdir -p out/math
 	@for f in $(MATH_FILES); do n=$$(basename $$f .psk); \

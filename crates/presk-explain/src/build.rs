@@ -983,12 +983,16 @@ fn elaboration(s: &State) -> Section {
         .prog
         .units
         .iter()
-        .flat_map(|u| u.asserts.iter().map(move |(span, ok)| (u, span, ok)))
-        .map(|(_, span, ok)| {
+        .flat_map(|u| u.asserts.iter().map(move |(span, how)| (u, span, how)))
+        .map(|(_, span, how)| {
             let text = s.sm.slice(*span).trim_start_matches("static assert").trim().to_string();
             let file = s.sm.file(span.file);
             let (line, _) = file.line_col(span.start);
-            vec![format!("`{text}`"), format!("`{}:{line}`", shown(Path::new(&file.name))), if *ok { "discharged: valid in Presburger arithmetic over the constants and the facts before it, then kept as a fact".into() } else { "**failed**".into() }]
+            vec![format!("`{text}`"), format!("`{}:{line}`", shown(Path::new(&file.name))), match how {
+                presk_types::elab::Asserted::Proved => "discharged: valid in Presburger arithmetic over the constants and the facts before it, then kept as a fact".into(),
+                presk_types::elab::Asserted::Assumed => "assumed: a fact of its file the others do not entail, checked at every call that replaces its dimensions and at the run's dimensions".into(),
+                presk_types::elab::Asserted::Failed => "**failed**".into(),
+            }]
         })
         .collect();
     if asserts.is_empty() {
@@ -1002,7 +1006,18 @@ fn elaboration(s: &State) -> Section {
     {
         let total: usize = h.params.iter().map(|(_, n)| n).sum();
         sec.prose(format!("**The parameters** of `{}`, its first argument: {} tensors, {total} reals at these dimensions.", s.o.entry, h.params.len()));
-        sec.listing_table(&["Parameter", "Reals"], h.params.iter().map(|(p, n)| vec![format!("`{p}`"), n.to_string()]).collect());
+        // A module's states (plan 0.19.0 step 3, D224), leaves of the same tree.
+        let states = match s.core.func(s.entry).params.first().map(|p| &p.ty) {
+            Some(presk_types::ty::Ty::Params(m)) => s.prog.state_paths(m),
+            _ => vec![],
+        };
+        if states.is_empty() {
+            sec.listing_table(&["Parameter", "Reals"], h.params.iter().map(|(p, n)| vec![format!("`{p}`"), n.to_string()]).collect());
+        } else {
+            let (k, n): (usize, usize) = h.params.iter().filter(|(p, _)| states.contains(p)).fold((0, 0), |(k, n), (_, m)| (k + 1, n + m));
+            sec.prose(format!("{k} of them, {n} reals, are **states** of their modules: leaves of the tree that no gradient reaches and no optimizer updates, which a training run's forward pass updates and every other evaluation reads."));
+            sec.listing_table(&["Parameter", "Reals", "Kind"], h.params.iter().map(|(p, n)| vec![format!("`{p}`"), n.to_string(), if states.contains(p) { "state".into() } else { "parameter".into() }]).collect());
+        }
     }
     sec.command(format!("presk dump {} --stage elab{}", s.file, consts_args(s)));
     sec.command(format!("presk check {}{} --summary", s.file, consts_args(s)));

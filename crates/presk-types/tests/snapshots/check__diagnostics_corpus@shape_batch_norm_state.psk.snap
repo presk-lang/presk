@@ -1,0 +1,16 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_batch_norm_state.psk
+---
+[E2019] Error: the running mean of `batch_norm` must be a `state` of its module
+    ,-[ examples/tests/diag/shape_batch_norm_state.psk:14:42 ]
+    |
+ 14 |     batch_norm(axis ch, x, weight, bias, mean, var)
+    |                                          ^^|^  
+    |                                            `--- not a state of the module
+    | 
+    | Help: declare them in the module, `state run_mean : ℝ[ch: C] init = zeros` and `state run_var : ℝ[ch: C] init = ones`, and name them here
+    | 
+    | Note: a training run updates the running statistics where `batch_norm` reads them: they are leaves of the module's tree that the gradient does not reach and no optimizer updates
+----'

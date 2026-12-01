@@ -2266,6 +2266,364 @@ parameters. `experiments/fc_rows.sh fc4` takes FC4's rows again, alone, on
 that binary (`out/fc4-0.18.2-step6/report.md`): 12.98 ms against 14.00 on
 the LLVM backend, still 0.927× (fails), natively 8.49×, in C 0.968×.
 
+## 37. ResNet-20's training step against PyTorch's (CB3 (a), D224)
+
+Plan 0.19.0's CB3 (a): `examples/coverage/resnet20.psk` trained by `optimizer
+sgd` with BatchNorm on the batch's statistics gives PyTorch's `float64`
+step. `experiments/vision/resnet20_step.py --reference RESNET_PY --cifar
+DIR --out OUT` takes the benchmark harness's `ResNet20`, an `nn.Module`,
+initializes it by PyTorch at `torch.manual_seed(0)` in `float64` and writes
+it as a checkpoint of the program's tree (`experiments/vision/torch_to_pskd.py`,
+the BatchNorm buffers as the states, every kernel in its own layout); writes
+the first 128 images of CIFAR-10's training split normalized as the
+reference's validation transform does (`experiments/vision/cifar_to_pskd.py`,
+whose unpickler admits numpy's arrays alone); runs PyTorch's step
+(`model.train()`, `nn.CrossEntropyLoss`, `torch.optim.SGD(lr = 0.1,
+momentum = 0.9, weight_decay = 5e-4)`) and presk's (`presk train --weights
+--data --steps 1 --optimizer-state` on the native backend in `f64`); and
+compares every tensor relative to its largest absolute value. On 172
+tensors, the new parameters, the momentum buffers and the running
+statistics, the worst gap is 5.2·10⁻¹³, under the statement's 10⁻⁸: CB3 (a)
+holds. The loss is 2.6386648698 in both. PyTorch's step takes 0.48 s,
+`presk train`'s 3.2 s with its compilation (`OUT/report.md`).
+
+## 38. ResNet-50 on MLPerf's weights (CB2 (a), CB4, CB7, D225)
+
+Plan 0.19.0's step 4: `examples/coverage/resnet50.psk`, ResNet-50 v1.5 as
+MLPerf's `resnet50_v1.onnx` computes it, BatchNorm folded into every
+convolution, against the benchmark harness's operator-explicit reference
+`resnet50_native.py`, on the same weights and the same images.
+- **The weights:** `experiments/vision/onnx_to_pskd.py MODEL.onnx OUT
+  --program examples/coverage/resnet50.psk --model ResNet50 --map resnet50`
+  writes the graph's 108 initializers as the program's checkpoint, after
+  checking each convolution's strides, padding and kernel against the
+  program's.
+- **The images:** `experiments/vision/imagenet_to_pskd.py VAL_DIR OUT
+  --reference DIR` preprocesses ImageNet's validation images by the
+  harness's own `pre_process_vgg` (OpenCV's `INTER_AREA` resize, a centre
+  crop, the channel means subtracted), one sample `ℝ[3, 224, 224]` each.
+- **CB2 (a):** `experiments/vision/resnet50_check.py cb2 --reference DIR
+  --onnx MODEL.onnx --val VAL_DIR --out OUT` runs `ResNet50.apply`
+  natively in `f64` on the first 16 images of `val_map.txt` and the
+  reference in `float64`. The worst gap is 2.6·10⁻¹⁵ of an image's largest
+  logit, under the statement's 10⁻⁸: CB2 (a) holds, every top-1 the same.
+- **CB4's row:** `resnet50_check.py cb4 …` runs the first 1 000 images
+  natively in `f32` and the reference in `float32` and `float64`. No top-1
+  decision differs, and all three classify 77.5 % of the images right. The
+  smallest margin between the first two `float64` logits is 1.3·10⁻³, at
+  least 32 times twice the `f32` run's largest gap.
+- **CB7:** `REF=DIR ONNX=MODEL.onnx experiments/vision/cb7.sh` times the
+  forward pass at batch 1 in `f32`, alone, on the ten X925 cores, five
+  processes a row (D126), against PyTorch's eager mode on the same input:
+
+| Row | Median, ms | Against PyTorch |
+|---|---|---|
+| native, default layout | 3 271.2 | 148× |
+| native, the plan | 364.9 | 16.5× |
+| LLVM, default layout | 1 579.7 | 71.5× |
+| LLVM, the plan | 200.1 | 9.06× |
+| C (GCC 16.2), default layout | 1 409.9 | 63.8× |
+| C (GCC 16.2), the plan | 181.0 | 8.19× |
+| PyTorch eager, 10 threads | 22.09 | 1 |
+
+The default layout divides no launch among threads. The plan `presk plan`
+gives with the frozen profile divides the convolutions among ten workers but
+does not tile them, and neither layout vectorizes them. CB7 is read on the
+plan's rows, on the same ten cores as PyTorch: 8.2× to 16.5×, inside the
+plan's predicted 5× to 50×; the default layout's rows are the one-thread
+floor (the user's choice, D225). The 1 × 1 convolutions take two fifths of
+the time and the 3 × 3 a third. A tiled convolution is the layout space's
+next question.
+
+## 39. YOLO11-L and Whisper Large v3 on their published weights (CB2 (b), (c), CB4, D226)
+
+Plan 0.19.0's step 5: `examples/coverage/yolo11.psk`, YOLO11-L as
+Ultralytics' `yolo11l.pt` computes it, and `examples/coverage/whisper.psk`,
+Whisper Large v3 as `transformers` computes it, each against its own
+library on the same weights and the same inputs.
+
+**YOLO11-L** (`experiments/vision/yolo11_check.py`, in `.venv-yolo`, `make
+venv-yolo`, Ultralytics' environment of its own: its library and weights
+are AGPL-3.0, read and never copied):
+- **The weights and the images:** `yolo11_check.py weights --pt
+  yolo11l.pt --out OUT` writes the checkpoint's `state_dict` as the
+  program's 847 leaves (its BatchNorms' running statistics as states).
+  MLPerf's COCO images are letterboxed by the predictor `model.predict(…,
+  conf=0.001)` sets up, each to its own shape, a multiple of 32: the
+  program's constants `HN` and `WN` are set per shape.
+- **CB2 (b):** `yolo11_check.py cb2 --pt yolo11l.pt --coco COCO_DIR --out
+  OUT` runs `Yolo11.apply` (the head's raw outputs) and `detect` (the
+  decoded predictions) natively in `f64` on the first 8 images and the
+  model in double. Each scale's raw outputs are within 4.4·10⁻¹⁴ of their
+  largest, under the statement's 10⁻⁸: CB2 (b) holds.
+- **CB4's row:** `yolo11_check.py cb4 …` runs `detect` natively in `f32` on
+  the first 100 images and the model as MLPerf runs it (fused, `float32`)
+  and in double, each through the predictor's own non-maximum suppression.
+  Of the 5 540 detections each keeps, none differs between presk's `f32`
+  and the reference's `float32`; against double both differ on the same 4.
+  The mAP@0.5:0.95 of the three on these images is 0.5901.
+
+**Whisper Large v3** (`experiments/speech/`, in `.venv-hf`):
+- **The weights:** `experiments/llama/hf_to_pskd.py MODEL_DIR -o OUT
+  --program examples/coverage/whisper.psk --model Whisper --map whisper
+  --encoding f32` writes the checkpoint's 1 259 tensors (binary16, exact in
+  `f32`) as the program's 50 leaves, the 32 layers of each side stacked.
+- **The front end** is the data's preparation: `whisper_to_pskd.py` reads
+  MLPerf's 30-s windows and computes their log-mel features by
+  `transformers`' `WhisperFeatureExtractor`, `[128, 3000]` each.
+- **The transcripts:** `whisper_check.py transcripts` decodes each window
+  greedily with the reference in `float32`, MLPerf's prompt first, the
+  token of the largest logit at each step; the decoder then reads that
+  transcript whole (teacher forcing), and the greedy decision at each
+  position is its logits' argmax.
+- **CB2 (c):** `whisper_check.py cb2 --model MODEL_DIR --dataset
+  DATASET_DIR --out OUT` runs `Whisper.encode` and `logits` natively in
+  `f64` on the first 8 windows, under the frozen profile's plan on ten
+  workers (a layout gives the same bits: the default layout's logits on a
+  window are the plan's byte for byte), against the reference in
+  `float64`. The encoder's states are within 1.9·10⁻¹² of their largest and the
+  logits within 5.4·10⁻¹⁵, under the statement's 10⁻⁸: CB2 (c) holds, every
+  position's argmax the same.
+- **CB4's row:** `whisper_check.py cb4 …` runs `greedy` natively in `f32`
+  on the first 50 windows and the reference in `float32` and `float64`.
+  No decision of the 3 286 differs, against either; the smallest margin
+  between the first two `float64` logits is 7.5·10⁻³.
+
+Two observations:
+- **The checker** could not check YOLO11-L at first: its witness search ran
+  in a time exponential in the file's static assertions, which are facts
+  of the whole file. It now searches the independent groups of variables
+  apart; the program checks in 0.02 s (D226).
+- **The native host's memory:** one Whisper window natively in `f32` peaks
+  at 32 GB of resident memory, where `presk memory` counts 6.6 GB needed
+  (the parameters and a live peak of 375 MB); the encoder alone in `f64`
+  peaks at 30 GB, where it counts 13.1 GB. Where the difference goes was
+  not measured further.
+
+## 40. BERT-large on SQuAD and Llama 3.1 8B on their published weights (CB2 (d), (e), CB3 (b), CB4, D227)
+
+Plan 0.19.0's step 6: `examples/coverage/bert_squad.psk`, BERT-large on
+MLPerf's SQuAD checkpoint with its fine-tuning's step, and
+`examples/coverage/llama31.psk`, Llama 3.1 8B Instruct, each against its
+reference on the same weights and the same inputs.
+
+**BERT-large** (`experiments/squad/`, in `.venv-hf`; DIR is the MLPerf
+harness's `inference/mlperf_bert`, whose `bert_native.py` is the
+reference and whose `create_squad_data.py` builds the features):
+- **The weights:** `bert_to_pskd.py model.pytorch -o OUT/bert-large-squad.psk.d`
+  writes the checkpoint's tensors (read by `torch.load(weights_only=True)`)
+  as the program's 23 leaves, the position table's first 384 rows, the
+  pooler left out.
+- **The features:** `squad_to_pskd.py --reference DIR --vocab vocab.txt
+  --dev dev-v1.1.json -o OUT.psk.d` runs the harness's own conversion, as
+  its query sample library does: the dev set's 10 833 features of 384
+  tokens; `--labeled` adds each answer's span.
+- **CB2 (d):** `bert_check.py cb2 --reference DIR --bert BERT_DIR --dev
+  dev-v1.1.json --out OUT` runs `squad` natively in `f64` on the first 16
+  features under the frozen profile's plan, against the reference in
+  `float64`: within 7.1·10⁻¹⁴ of each feature's largest logit, under the
+  statement's 10⁻⁸. CB2 (d) holds.
+- **CB4's row:** `bert_check.py cb4 …` chooses each feature's answer span
+  as the harness's post-processing does, from presk's `f32` and the
+  reference's `float32` and `float64` logits, on the first 100 features: no
+  span differs; the smallest `float64` margin between the best span's score
+  and the second's is 0.15.
+- **CB3 (b):** `bert_check.py cb3 …` takes one AdamW step of the
+  fine-tuning (`presk train --steps 1 --optimizer-state` in `f64`) on 4
+  labeled features from the checkpoint, against the reference under
+  autograd with `torch.optim.AdamW`. 65 of the 69 tensors are within the
+  bound (the parameters within 3.9·10⁻⁹, the moments within 2.7·10⁻¹⁴); the
+  moments of the span head's bias and of the attention's key bias are not:
+  their gradient is exactly zero, each bias shifting a softmax's inputs by
+  one amount, and both sides hold its rounding, 10⁻¹⁷ and less. CB3 (b)
+  fails as written.
+
+**Llama 3.1 8B Instruct** (`experiments/llama/llama31_check.py`, in
+`.venv-hf`):
+- **The weights:** `hf_to_pskd.py MODEL_DIR -o OUT/llama-3.1-8b.psk.d
+  --program examples/coverage/llama31.psk --model Llama31 --map llama31`
+  writes the checkpoint's 291 tensors in their `bf16` as the program's 12
+  leaves, 16 GB.
+- **presk** runs under a realization that stores every parameter in
+  `bf16` and computes in `f64` or `f32` elsewhere, under the frozen
+  profile's plan on ten workers: what all-`f64` and all-`f32` compute, in 16
+  GB of parameters.
+- **The reference** is `transformers`' `LlamaForCausalLM`; in `float64`
+  its decoder layers run one at a time, each loaded once and run on every
+  context, the whole model being 64 GB (`llama31_check.py layers` checks
+  on Llama 3.2 1B that this order gives the whole model's bits).
+- **CB2 (e):** `llama31_check.py cb2 --model MODEL_DIR --prompts
+  sample_cnn_eval_5000.json --out OUT` runs `logits` natively in `f64` on
+  MLPerf's first 8 prompts (written by `presk run --out`): within 5.1·10⁻¹³
+  of each prompt's largest logit, under the statement's 10⁻⁸, every argmax
+  the same. CB2 (e) holds.
+- **CB4's row:** `llama31_check.py continuations` then `cb4` runs `greedy`
+  natively in `f32` on the first 50 prompts, each followed by the
+  reference's greedy continuation (128 tokens each), 48 740 positions: no
+  decision differs from the reference's in `float32`; both differ from
+  `float64` at one position; the smallest `float64` margin is 2.7·10⁻⁵.
+
+Three observations:
+- **Memory:** run as Llama 3.2 1B was, Llama 3.1 8B would not fit:
+  the tree a checkpoint is read against drew the initializer in `f64`, the
+  file was read whole, and every leaf was widened to `f64`. Fixed (D227):
+  8B's run peaks at 15.9 GB on 64 tokens, and one Whisper window, §39's 32
+  GB, at 19.9 GB.
+- **`presk plan`** took 54 s and 21.8 GB on Llama 3.2 1B, drawing the
+  initializer too; it now takes under a second, the plans byte for byte
+  the same.
+- **The training step's bits:** of four runs of BERT-large's step at its
+  full size, one differed from the three others at the rounding level
+  (2.0·10⁻¹⁴); where was not sought (D227).
+
+## 41. One input of each through the exact reference, and a budget on ResNet-50 (CB5, CB6, D228)
+
+Plan 0.19.0's step 7: each benchmark on one input through the reference
+interpreter at 128 bits, the `f64` run's gap to it against the static
+bound; and ResNet-50's logits solved at a budget read off the exact
+margins of a calibration sample of images.
+
+**CB5** (`experiments/cb5.sh`, `experiments/cb5.py`, `make cb5 ROWS="…"`;
+the inputs are the earlier steps' files, `S4`, `S5`, `S6`):
+- **The parts.** At 128 bits the reference holds a real in about 80
+  bytes, so Whisper whole (1.54·10⁹ parameters) or Llama 3.1 8B whole
+  does not fit in falicon's 119 GB. CB5 runs Llama 3.1 8B's block 0
+  (`block` in `examples/coverage/llama31.psk`) on prompt 0's 422 token
+  rows, its input in the whole model, and Whisper's encoder
+  (`Encoder.apply`) and its decoder's logits (`decode` in
+  `examples/coverage/whisper.psk`) apart, the decoder on the encoder's
+  exact states rounded to `f64`. `experiments/cb5.sh inputs` writes the
+  parts' checkpoints by `hf_to_pskd.py --within PATH [--layer I]` and
+  checks them against the whole models' files byte for byte (`cb5.py
+  parts`).
+- **A row** is one `presk calibrate --precision --bits 128 --result`,
+  the envelope and the exact result from one run on the reference
+  interpreter, in a memory scope of its own; `presk check --precision
+  --realize f64 --model all`, the bound under each rule (`cond`, the
+  default and the statement's, `normwise` and `k`; `rss` an estimate);
+  the entry natively in `f64` (`presk run --out`); and `cb5.py gap`, the
+  largest |`f64` − exact| over the output, the exact result read as two
+  doubles. `experiments/cb5.sh report` writes the table.
+- **The cost.** The envelope's run measures every site's magnitudes,
+  rounding and sums' terms, about five times a plain exact run (17 min
+  40 s against 3 min 4 s on block 0 at 16 tokens, 33 min against 6 min 42 s
+  on ResNet-50's image); Whisper's encoder on one window takes days.
+
+The rows (`out/step7-0.19.0/cb5/report.md`), the gap the largest
+|`f64` − exact| over the output, each bound by `presk check --precision
+--realize f64`:
+
+| row | output | elements | largest | gap | bound `cond` | `cond` / gap | `normwise`, `k` | exact run | peak | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ResNet-50 | the logits, the first image of `val_map.txt` | 1 001 | 18.87 | 2.18·10⁻¹⁴ | 1.75·10¹¹ | 8.0·10²⁴ | 3.8·10⁹⁷, 9.1·10⁷⁰ | 48 min 47 s | 2.2 GB | holds |
+| YOLO11-L | the three raw head outputs, `000000397133.jpg` at 448×640 | 846 720 | 23.57 | 5.91·10⁻¹³ | ∞ | ∞ | ∞, ∞ | 5 h 18 min | 3.7 GB | holds |
+| BERT-large | the start and end logits, the dev set's first feature | 768 | 10.03 | 4.01·10⁻¹⁴ | 2.99·10¹⁰⁷ | 7.5·10¹²⁰ | ∞, ∞ | 8 h 52 min | 24.2 GB | holds |
+| Llama 3.1 8B, block 0 | prompt 0's 422 token rows | 1 728 512 | 3.215 | 1.95·10⁻¹⁴ | 2.66·10⁻⁴ | 1.4·10¹⁰ | 4.5·10⁸, 1.9·10¹⁶ | 6 h 50 min | 18.7 GB | holds |
+| Whisper's encoder | window 0's states | 1 920 000 | 19.99 | 5.80·10⁻¹² | 2.19·10³¹ | 3.8·10⁴² | ∞, ∞ | 88 h 19 min | 56.8 GB | holds |
+| Whisper's decoder | the logits of window 0's 87 tokens, on the encoder's exact states | 4 512 342 | 28.21 | 8.96·10⁻¹⁴ | 1.37·10⁹¹ | 1.5·10¹⁰⁴ | ∞, ∞ | 16 h 13 min | 65.0 GB | holds |
+
+- **The gap** is 10⁻¹⁵ to 10⁻¹⁴ of each output's largest element, and
+  2.9·10⁻¹³ on Whisper's encoder, over its 32 layers and 1 500 frames:
+  `f64`'s rounding over the whole network, and nothing else.
+- **The bound holds on every row and is vacuous on five.** On
+  ResNet-50 the `cond` rule's bound is 10¹⁰ times the largest logit, on
+  BERT-large 10¹⁰⁶ times, on Whisper's encoder 10³⁰ times and on its
+  decoder 10⁸⁹ times; on YOLO11-L every rule's overflows `f64` (69 of
+  its 240 sites are infinite, the others reach 10²⁸¹). A site's bound is
+  its function's, over all its calls, so a function a network calls at
+  every depth, a convolution's or a block's, carries the deepest call's
+  bound. Only Llama's block, one block of 32, has an informative bound:
+  2.7·10⁻⁴, 8·10⁻⁵ of its largest output.
+- **Whisper's rows** took the longest: the encoder 88 h on one window,
+  then the decoder 16 h on its exact states rounded to `f64`, which
+  `cb5.py context` writes with the window's 87 tokens (the user's choice,
+  "Whole, MR first").
+
+**CB6** (`experiments/cb6.sh`, `experiments/cb6.py`, `make cb6`):
+- **The images.** The held-out set is CB4's 1 000, the first of
+  `val_map.txt`; the calibration sample the 1 000 after them,
+  preprocessed by the harness's own `pre_process_vgg`.
+- **The exact logits** of every image at 128 bits, one image a run, 12
+  runs side by side, each in a scope of 8 GB (`cb6.sh exact`); each run's
+  logits as two doubles, its exact decision and its margin (`cb6.py
+  exact`).
+- **ε\*(δ)** from the calibration sample's margins (`cb6.py eps`, D118's
+  method, D186's form).
+- **The solve:** an envelope on four calibration images, the batch's
+  dimension bound by its samples, then `presk solve --budget-abs ε*(δ)
+  --menu f64,f32,bf16,int8,int4 --narrow measured --sweep f64 --measure
+  native` on the published weights, at δ = 1 %, the statement's, and at
+  δ = 0.7646 %, MLPerf's rule for ResNet-50 (99 % of the reference's
+  76.46 % top-1: at most δ of the decisions changed moves the top-1 by at
+  most δ).
+- **The judgment:** each solved realization, all-`f32` and all-`f64`
+  natively on the 1 000 held-out images, 50 a run, against the exact
+  logits: the gap, the decisions that change, the bytes, and the top-1
+  against the labels beside the exact decisions' (`cb6.py measure`,
+  `report`).
+
+**The margins and the budgets** (`out/step7-0.19.0/cb6/report.md`):
+
+| sample | images | smallest margin | 1 % quantile | median |
+|---|---|---|---|---|
+| calibration, images 1 000–1 999 | 1 000 | 2.31·10⁻³ | 2.66·10⁻² | 3.14 |
+| held-out, images 0–999 | 1 000 | 1.31·10⁻³ | 2.12·10⁻² | 3.28 |
+
+ε\*(1 %) = 6.35·10⁻³ (k = 4 of 1 000 by Clopper–Pearson at α = 0.05)
+and ε\*(0.7646 %) = 3.70·10⁻³ (k = 2). A tenth of MLPerf's δ, 0.07646 %,
+would need at least 3 917 calibration images with no margin under 2ε.
+
+**The solve.** Both budgets give the same realization, byte for byte: 35
+of the 108 parameters stored away from `f64`, 32 in `f32` and three in
+`bf16` (`l2b2.conv2.k`, `l2b3.conv2.k`, `l3b3.conv1.k`), 28 of the 32
+narrowable sites in `f32`; measured 3.28·10⁻³ on the four calibration
+images of the envelope, inside both budgets; each solve 1 h 13 min,
+2.86 GB. **On the held-out images:**
+
+| realization | bytes at rest | traffic | gap | gap / ε\*(1 %) | gap / ε\*(0.7646 %) | decisions changed | top-1 |
+|---|---|---|---|---|---|---|---|
+| all-`f64` | 2.04·10⁸ | 3.49·10⁸ | 1.19·10⁻¹³ | 1.9·10⁻¹¹ | 3.2·10⁻¹¹ | 0 | 77.5 % |
+| all-`f32` | 1.02·10⁸ | 1.743·10⁸ | 4.89·10⁻⁵ | 0.0077 | 0.013 | 0 | 77.5 % |
+| solved, at both δ | 1.04·10⁸ | 1.823·10⁸ | 1.52·10⁻² | 2.39 | 4.11 | 0 | 77.5 % |
+
+The exact decisions' top-1 on these 1 000 images is 77.5 % (MLPerf's
+76.46 % is the 50 000's).
+- **The budget is not kept off the sample.** The realization's gap on the
+  held-out images is 2.4 times ε\*(1 %): 59 of the 1 000 images exceed
+  ε\*(1 %) and 489 exceed ε\*(0.7646 %). Its median per image,
+  3.67·10⁻³, is the four calibration images' gap: four images measure
+  the typical gap, not the largest (D156 found the same on the course
+  GPT's windows).
+- **No decision changes,** and the top-1 is the exact decisions':
+  twelve images have a margin under twice the gap, and none flips.
+- **All-`f32` dominates the solved realization:** 1.8 % fewer bytes at
+  rest, 4.4 % less traffic, and a gap 311 times smaller, under 1 % of
+  ε\*(1 %). The solver leaves at `f64` the 77 parameters whose first
+  narrowing saves under 10⁻³ of the traffic (rule 2, D169), four of its
+  32 narrowable sites and the four values it does not offer, and buys
+  the difference with three parameters in `bf16`, which make the gap.
+
+**Two more solves** (the user's choice, D228's addendum). `cb6.sh` takes
+`TAG`, `MENU` and `SOLVE_ARGS`, so that a solve has a directory of its
+own beside the record's, and `report.md` gains a table of the solves:
+
+| realization | bytes at rest | traffic | gap | gap / ε\*(1 %) | gap / ε\*(0.7646 %) | decisions changed | top-1 |
+|---|---|---|---|---|---|---|---|
+| rule 2 off (`--min-gain 0`), at ε\*(1 %) | 1.02·10⁸ | 1.928·10⁸ | 1.56·10⁻² | 2.46 | 4.22 | 0 | 77.5 % |
+| rule 2 off, at ε\*(0.7646 %) | 1.02·10⁸ | 1.920·10⁸ | 1.26·10⁻² | 1.98 | 3.40 | 0 | 77.5 % |
+| the menu `f64,f32`, at ε\*(0.7646 %) | 1.05·10⁸ | 1.774·10⁸ | 2.01·10⁻⁵ | 0.0032 | 0.0054 | 0 | 77.5 % |
+
+- **Rule 2 off is dearer.** The solve then narrows every parameter, one
+  or two biases of 64 elements to `bf16`, but leaves 11 or 12 of its 36
+  sites at `f64`: 5–6 % more traffic than the record's solve and 10 %
+  more than all-`f32`. Its gap on the held-out images is still 2 to 4
+  times the budgets, and the `bf16` biases make it: at 0.7646 % one
+  bias, 128 bytes saved, is its only value narrower than all-`f32`'s.
+- **The menu `f64,f32`** gives all-`f32` with rule 2's 77 values at
+  `f64`, without a widening round: 2.7 % less traffic than the record's
+  solve, 1.75 % more than all-`f32`, and a gap half all-`f32`'s, inside
+  both budgets on the held-out images.
+
 ## What these experiments do not show
 
 - **Speed against a mature stack, beyond one model on one machine.** §3's

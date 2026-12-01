@@ -1,0 +1,14 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_pool_symbolic.psk
+---
+[E2018] Error: a position of the pool along `t` may read only padding
+   ,-[ examples/tests/diag/shape_pool_symbolic.psk:7:32 ]
+   |
+ 7 | fn f(x : ℝ[t: T]) -> ℝ[] = sum(max_pool(axis t, k: 3, stride = 2, pad = (0, 3), x))
+   |                                ^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^  
+   |                                                         `--------------------------- the last position starts inside the axis: `2*⌊T/2⌋ <= T - 1` fails for T = 4
+   | 
+   | Note: a pool's padding holds no value: the max is over the positions its window reads inside the axis, and a window of padding alone has none
+---'

@@ -1,0 +1,18 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_assert_call.psk
+---
+[E1004] Error: this call does not satisfy `H >= 3`, a static assertion of `conv`'s file
+    ,-[ examples/tests/diag/shape_assert_call.psk:12:43 ]
+    |
+  6 | static assert H >= 3
+    | ^^^^^^^^^^|^^^^^^^^^  
+    |           `----------- asserted here
+    | 
+ 12 | fn narrow(y : ℝ[h: 2]) -> ℝ[h: 0, k: 3] = conv(y)
+    |                                           ^^^|^^^  
+    |                                              `----- at this call it reads `3 <= 2`, which is false
+    | 
+    | Note: an assertion on a symbolic dimension is a fact of its file, and an obligation at every call that gives that dimension another value
+----'

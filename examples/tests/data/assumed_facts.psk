@@ -1,0 +1,19 @@
+-- Static assertions on symbolic dimensions taken as facts of their file
+-- (plan 0.19.0 step 1, D222): `D % 12 == 0` makes `D / 12` the length of an
+-- axis of a signature, and `H >= 3` gives an unpadded window of 3 over `h`
+-- its position. Neither follows from the other facts: each is assumed where
+-- the file is checked, and is an obligation at every call that gives `D` or
+-- `H` another value (`fixed` gives `H` 7) and at the run's dimensions
+-- (presk-types/tests/check.rs, presk-interp/tests/run.rs).
+dim D
+dim H
+static assert D % 12 == 0
+static assert H >= 3
+
+fn heads(x : ℝ[a: D / 12, b: 12]) -> ℝ[a: D / 12] = sum(axis b, x)
+
+fn smooth(y : ℝ[h: H]) -> ℝ[h: H - 2] = sum(axis k, window(axis h, k: 3, y))
+
+fn fixed(y : ℝ[h: 7]) -> ℝ[h: 5] = smooth(y)
+
+fn both(x : ℝ[a: D / 12, b: 12], y : ℝ[h: H]) -> ℝ[] = sum(axis a, heads(x)) + sum(axis h, smooth(y))

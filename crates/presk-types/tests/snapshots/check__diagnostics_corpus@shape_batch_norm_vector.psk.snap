@@ -1,0 +1,14 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_batch_norm_vector.psk
+---
+[E2003] Error: the weight of `batch_norm` must be `ℝ[ch: C]`, found `ℝ[C]`
+    ,-[ examples/tests/diag/shape_batch_norm_vector.psk:13:28 ]
+    |
+ 13 |     batch_norm(axis ch, x, weight, bias, mean, var)
+    |                            ^^^|^^  
+    |                               `---- not a vector of the channel axis by name
+    | 
+    | Note: the vector broadcasts into the operand by the axis's name, wherever the axis is
+----'

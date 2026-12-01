@@ -1,0 +1,18 @@
+-- E2010: `optimizer sgd`'s Nesterov step reads the momentum buffer, so
+-- `nesterov = true` needs a `momentum` (plan 0.19.0 step 3, question 91,
+-- D224), as `torch.optim.SGD` requires.
+dim B
+module Toy {
+  param w : ℝ[4]
+  fn apply(x : ℝ[batch: B, 4]) -> ℝ[batch: B, 4] = x * w
+}
+fn loss(θ : params Toy, batch : ℝ[batch: B, 4]) -> ℝ[] = mean(Toy.apply(θ, batch))
+optimizer sgd {
+  lr       : f64 = 0.1
+  nesterov : bool = true
+}
+training run {
+  model     = Toy
+  objective = loss
+  optimizer = sgd
+}

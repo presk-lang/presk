@@ -211,6 +211,40 @@ fn version_two_encodings() {
     assert_eq!(bad([Enc::F64, Enc::F64, Enc::F32, Enc::F64], &v), "E9005");
 }
 
+/// A parameter tree's leaves one at a time (plan 0.19.0 step 6, D227): a
+/// leaf of `f32` or `bf16` kept in its encoding when asked, its codes as the
+/// file holds them, every other leaf widened to `f64`, the numbers `get`
+/// reads; an index leaf refused.
+#[test]
+fn params_leaves_keep_or_widen() {
+    use presk_data::{Enc, Reals, write_encoded};
+    let ty = "(ℝ[a: 3], ℝ[b: 2], ℝ[c: 2])";
+    let layout = Layout::from_type_text(ty).unwrap();
+    let v = Value::Tuple(vec![Value::Real(vec![1.5, -0.25, 3.0]), Value::Real(vec![f64::from(0.1f32), -2.0]), Value::Real(vec![0.1, 7.0])]);
+    let encs = [Enc::Bf16, Enc::F32, Enc::F64];
+    let path = tmp("leaves.psk.d");
+    write_encoded(&path, ty, &layout, &encs, std::slice::from_ref(&v)).unwrap();
+    let mut r = Reader::open(&path).unwrap();
+    let wide: Vec<Reals> = r.params_leaves(0, |_, _| false).unwrap();
+    let Value::Tuple(parts) = r.get(0).unwrap() else { panic!("a tuple") };
+    let got: Vec<Value> = wide.iter().map(|l| match l {
+        Reals::F64(x) => Value::Real(x.clone()),
+        other => panic!("widened: {other:?}"),
+    }).collect();
+    assert_eq!(got, parts, "widened, the numbers `get` reads");
+    let kept = r.params_leaves(0, |_, e| e != Enc::F64).unwrap();
+    let bf = |x: f32| (x.to_bits() >> 16) as u16;
+    assert_eq!(kept, vec![Reals::Bf16(vec![bf(1.5), bf(-0.25), bf(3.0)]), Reals::F32(vec![0.1, -2.0]), Reals::F64(vec![0.1, 7.0])]);
+    // Only the leaves asked for.
+    let one = r.params_leaves(0, |k, _| k == 1).unwrap();
+    assert!(matches!(&one[0], Reals::F64(_)) && matches!(&one[1], Reals::F32(_)));
+    // Indices are no parameter.
+    let ity = "(ℝ[a: 2], idx[5][2])";
+    let ip = tmp("leaves-idx.psk.d");
+    presk_data::write(&ip, ity, &Layout::from_type_text(ity).unwrap(), [&Value::Tuple(vec![Value::Real(vec![1.0, 2.0]), Value::Idx(vec![1, 4])])]).unwrap();
+    assert_eq!(Reader::open(&ip).unwrap().params_leaves(0, |_, _| true).unwrap_err().code, "E9005");
+}
+
 /// Version 3 (plan 0.18.0 step 1, D204): a leaf in a format given by its
 /// parameters, its six bytes in the header and its codes in the fewest
 /// whole bytes, read back exactly; a format of its own code is written by

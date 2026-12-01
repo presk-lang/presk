@@ -58,11 +58,31 @@ pub struct Calibrate<'a> {
     pub formats: Vec<presk_format::Float>,
 }
 
+/// An envelope with the exact result of the run it was measured on
+/// (`presk calibrate --result`, plan 0.19.0 step 7, D228).
+pub struct Calibrated {
+    pub env: Envelope,
+    /// The entry, whose return type the result is printed by.
+    pub func: FuncId,
+    /// The entry's dimensions, named, as `presk run --json` prints them.
+    pub dims: Vec<(String, u64)>,
+    /// The entry's result on the reference interpreter at the envelope's
+    /// bits: the exact reals of the run whose magnitudes are recorded.
+    pub result: Value,
+}
+
 /// The magnitude envelope of an entry (plan 0.5.0 §3.2): the entry run once
 /// on the reference interpreter, the largest `|x|` at every site recorded,
 /// with the floors, the element counts, the operations and the sums' terms.
 /// The error is the message `presk calibrate: ` prefixes.
 pub fn calibrate(core: &presk_core::Program, prog: &ElabProgram, c: &Calibrate) -> Result<Envelope, String> {
+    calibrate_result(core, prog, c).map(|c| c.env)
+}
+
+/// [`calibrate`], the run's exact result kept: what the envelope is
+/// measured on is also the exact reference of a gap, which a model taking
+/// hours a run on the reference interpreter is not run twice for.
+pub fn calibrate_result(core: &presk_core::Program, prog: &ElabProgram, c: &Calibrate) -> Result<Calibrated, String> {
     let opts = RunOptions { entry: c.entry.into(), dims: c.dims.clone(), seed: c.seed, bits: c.bits, digits: 17 };
     let mut backend = InterpBackend::new(core, prog, c.bits);
     backend.interp.magnitudes = Some(Default::default());
@@ -85,9 +105,10 @@ pub fn calibrate(core: &presk_core::Program, prog: &ElabProgram, c: &Calibrate) 
     env.consts = c.consts.to_vec();
     env.weights = c.weights.map(|w| w.display().to_string());
     env.data = c.data.map(|d| DataSlice { path: d.display().to_string(), from: c.from, samples: c.samples });
-    entry_args(core, prog, &opts, env.data.as_ref(), c.weights).and_then(|(func, fdims, args)| {
+    let (func, dims, result) = entry_args(core, prog, &opts, env.data.as_ref(), c.weights).and_then(|(func, fdims, args)| {
         let one = Realization::uniform(Dtype::F64);
-        Backend::prepare(&mut backend, func, &fdims, &one).and_then(|p| Backend::call(&mut backend, &p, args)).map_err(|e| e.message)
+        let dims = fdims.iter().map(|(v, n)| (prog.dim_name(*v), *n)).collect();
+        Backend::prepare(&mut backend, func, &fdims, &one).and_then(|p| Backend::call(&mut backend, &p, args)).map(|r| (func, dims, r)).map_err(|e| e.message)
     })?;
     env.observe(&backend.interp.magnitudes.take().unwrap_or_default());
     env.observe_minima(&backend.interp.minima.take().unwrap_or_default());
@@ -101,10 +122,13 @@ pub fn calibrate(core: &presk_core::Program, prog: &ElabProgram, c: &Calibrate) 
     // sites and the model's at a few, so the counts of a batch of one are
     // taken by running the entry again on the first sample alone. The
     // values are not kept, so 64 bits do; the counts depend on no value.
+    // The batch's dimension is the slice's, 1, even when `--dim` gave the
+    // batch's (D228).
     if let Some(d) = env.data.as_ref().filter(|d| d.samples != Some(1)) {
         let one = DataSlice { path: d.path.clone(), from: d.from, samples: Some(1) };
         let bits = c.bits.min(64);
-        let opts = RunOptions { entry: c.entry.into(), dims: c.dims.clone(), seed: c.seed, bits, digits: 17 };
+        let dims = presk_train::without_batch_dim(core, prog, c.entry, &c.dims);
+        let opts = RunOptions { entry: c.entry.into(), dims, seed: c.seed, bits, digits: 17 };
         let mut counter = InterpBackend::new(core, prog, bits);
         counter.interp.elems = Some(Default::default());
         entry_args(core, prog, &opts, Some(&one), c.weights).and_then(|(func, fdims, args)| {
@@ -113,7 +137,7 @@ pub fn calibrate(core: &presk_core::Program, prog: &ElabProgram, c: &Calibrate) 
         })?;
         env.per_sample = counter.interp.elems.take().unwrap_or_default();
     }
-    Ok(env)
+    Ok(Calibrated { env, func, dims, result })
 }
 
 /// The bound of `presk check --precision`, by every rule asked, and the gap
@@ -466,7 +490,9 @@ pub fn solve(core: &mut presk_core::Program, prog: &ElabProgram, env: &Envelope,
             return Err(SolveError::NoHeldout("the envelope was calibrated on every sample of its data file".into()));
         };
         let slice = DataSlice { path: d.path.clone(), from: d.from + n, samples: Some(a.options.heldout.unwrap_or(n)) };
-        let (_, hdims, hargs) = entry_args(core, prog, &opts, Some(&slice), a.weights).map_err(SolveError::NoHeldout)?;
+        // The batch's dimension is the held-out slice's (D228).
+        let hopts = RunOptions { entry: opts.entry.clone(), dims: presk_train::without_batch_dim(core, prog, &opts.entry, &opts.dims), seed: opts.seed, bits: opts.bits, digits: opts.digits };
+        let (_, hdims, hargs) = entry_args(core, prog, &hopts, Some(&slice), a.weights).map_err(SolveError::NoHeldout)?;
         let mut exact = InterpBackend::new(core, prog, a.bits);
         let href = Backend::prepare(&mut exact, entry, &hdims, &one).and_then(|p| Backend::call(&mut exact, &p, hargs.clone())).map_err(|e| SolveError::Reference(e.message))?;
         Some((hdims, hargs, href))

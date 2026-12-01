@@ -174,7 +174,8 @@ presk run examples/spec/minigpt/train_minigpt.psk --entry loss \
 | `--profile FILE.json` | with `--opt`: extract by the calibrated roofline of this machine profile (`presk bench --calibrate`) instead of operation counts; the run's `--dim`s are the dimensions it evaluates. Also on `train`, `serve`, `bench`, `export`, `dump --stage core-opt`. |
 | `--threads N` | workers a parallel kernel may use on the native backend (`native` chapter); the default is the machine's cores, `1` keeps every kernel on one thread. Also on `presk train` and `presk bench`. |
 | `--data FILE.psk.d` | take the entry's **last** argument from a data file instead of synthesizing it, and bind the `batch` axis of that argument to the number of samples read. An objective is then evaluated on its own dataset, and a plain function on a corpus; `--samples N` reads only the first `N`, from sample `--from I` (default 0). The other arguments are synthesized from `--seed` as usual. A leaf the file stores in a format given by its parameters (`.psk.d` version 3) is read as that format's values, −0 included, the code a machine's memory holds, which no conversion into a format whose underflow is +0 gives; every other real leaf is read as `f64` and converted to its storage type (since 0.18.0 step 6, D209). |
-| `--weights ckpt/final.psk.d` | take the entry's **first** argument, its parameters, from a checkpoint (0.6.0 step 7): with `--data`, a trained model's loss on held-out text is one command. The checkpoint must be of the dimensions the entry is run at (`E9005` otherwise). Its parameters are never synthesized first (since 0.17.0 step 7, D180): the checkpoint is read against zeros of their shape, which the kernel backend's host builds without computing anything, so the run holds the model once in the backend's type. `presk export`, `bench`, `quantize`, `solve` and `calibrate` read `--weights` the same way. |
+| `--weights ckpt/final.psk.d` | take the entry's **first** argument, its parameters, from a checkpoint (0.6.0 step 7): with `--data`, a trained model's loss on held-out text is one command. The checkpoint must be of the dimensions the entry is run at (`E9005` otherwise). Its parameters are never synthesized first (since 0.17.0 step 7, D180): the checkpoint is read against zeros of their shape, which the kernel backend's host builds without computing anything, so the run holds the model once in the backend's type. Until 0.19.0 step 6 (D227) the host still drew the initializer's `normal` and `xavier_uniform` values for that tree, in `f64`, the model's size in `f64` held and 45 s spent for Llama 3.2 1B; it now draws nothing there, the tree's numbers never being read, only its shapes, and the file's leaves are read one at a time. A parameter that the realization's `params` stores in the type its file holds it in, `f32` or `bf16`, is read in that type and stored as it is, not widened to `f64` first: Llama 3.1 8B's `bf16` checkpoint is held in 16 GB, where `f64` would take 64. `presk export`, `bench`, `quantize`, `solve` and `calibrate` read `--weights` the same way, every parameter in `f64`. |
+| `--out FILE.psk.d` | write the result to a data file instead of printing it (since 0.19.0 step 6, D227): one sample of the result's type, closed, with its axes' names (`ℝ[batch: 1, seq: 1717, vocab: 128256]`), its reals the executor's numbers in `f64` exactly, its indices as they are, a tuple leaf by leaf; nothing on standard output, one line on standard error. For a result too large to print: Llama 3.1 8B's logits over a prompt of 1 717 tokens are 2.2·10⁸ numbers, gigabytes of JSON, which `--json` builds in exact arithmetic first. On the kernel interpreter and the native backends; the reference interpreter's exact reals are refused (exit 2). |
 
 **Inputs** are synthesized from the parameter types: real tensors from a
 standard normal, index tensors uniformly in `[0, N)`, `params M` by running
@@ -198,8 +199,9 @@ values are bound and checked against the file's bounds, an entry whose body
 (or a function it calls, a closure it applies, a fold of count at least
 one) holds an operation undefined at them is refused before anything runs
 (`E7003`, `diagnostics` chapter): `mean` over no element, a selection
-outside its axis, `embed`, `cross_entropy`, `argmax`, `sample` with no
-index below `V`, their derivatives. Every command that runs an entry
+outside its axis, a `window` with no position, a max or a min over an
+axis of length 0, `embed`, `cross_entropy`,
+`argmax`, `sample` with no index below `V`, their derivatives. Every command that runs an entry
 checks it, `train` and `serve` at each call, on every backend.
 
 **Randomness**: every draw is a function of a key. A key argument is
@@ -587,7 +589,14 @@ Executes the file's `training run` on the backend of `--backend`/`--realize`
 (the reference interpreter by default): see the `training` chapter for the
 loop, the flags (`--const`, `--data`, `--steps`, `--epochs`, `--seed`,
 `--bits`, `--log-every`, `--ckpt`, `--json`, `--threads`, `--opt`,
-`--profile`) and two runs. `--realize @R.json` takes a realization solved for
+`--profile`, and since 0.19.0 step 3 `--weights` and `--optimizer-state`)
+and two runs. Since 0.19.0 step 3, `--data FILE` binds the run's
+dimensions from `FILE`, whose samples may have other lengths than the
+run's own file's, which need not exist; the run's checkpoints hold the
+model's states (`training` chapter, "A module's states"), and a
+realization that holds a nonzero constant in a type that rounds it to zero
+or to an infinity is warned of (`W0005`), as every command that runs
+under a realization warns. `--realize @R.json` takes a realization solved for
 the training step (`presk solve --step`), whose `functions` map gives each
 function of the step its type; a realization that quantises weights is
 refused. `--plan @P.json` takes a realization plan instead, as `presk run`
@@ -645,7 +654,7 @@ serve`, no weights file, or a malformed `--prompt`/`--dim`.
 presk calibrate --precision FILE.psk --entry ENTRY [--data FILE.psk.d]
     [--samples N] [--from K] [--dim NAME=N] [--const NAME=N]
     [--weights ckpt/final.psk.d] [--bits 256] [--seed 0] [--out ENV.json]
-    [--range] [--formats F,…] [--compare OTHER.json] [--remat store|recompute]
+    [--result R.json] [--range] [--formats F,…] [--compare OTHER.json] [--remat store|recompute]
 ```
 
 Measures the **magnitude envelope**: the largest `|x|` at each site, on the
@@ -670,7 +679,10 @@ beside the bound, and a realization solved from it, are on the same inputs.
 With `--data` and more than one sample it also runs the entry on the first
 sample alone, for its element counts only, and records them as
 `per_sample` (since 0.16.0, D158): `presk solve` prices the activations at
-them, the same at any `--samples`. `--range` also records each site's
+them, the same at any `--samples`. That run binds the batch's dimension to
+its one sample, as `presk solve --narrow heldout`'s held-out slice binds it
+to its own, so that `--dim B=N` beside `--samples N` is accepted (before
+0.19.0 step 7 both stopped with `E7001`, D228). `--range` also records each site's
 smallest and largest value, signed (`range`, since 0.18.0 step 4, D207),
 which an asymmetric scale and its zero point are computed from (`presk
 scales`); without it the envelope is the text it always was. `--formats
@@ -678,6 +690,13 @@ f16,e4m3fn` also records each site's largest rounding error in those float
 formats, beside `f64`, `f32` and `bf16` (since 0.18.0 step 5, D208), a
 format by its parameters among them, its commas inside its parentheses:
 what the solver charges a value in a format the envelope measured.
+`--result R.json` also writes the entry's result on that run, its exact
+reals, as `presk run --backend interp --bits B --json --result-only
+--digits 17` prints it, byte for byte (since 0.19.0 step 7, D228): the
+exact reference a realization's gap is measured against, from the run the
+envelope is measured on, so that a model taking hours a run on the
+reference interpreter is not run twice; with `--step`, which has no
+entry's result, it is refused (exit 2).
 
 ### `presk calibrate --step`: one training step
 

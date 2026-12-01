@@ -1008,8 +1008,10 @@ fn plan_of(file: &str, entry: &str, args: &[String], realize: &str, out: &Path) 
 }
 
 /// The kernels of an entry's derivatives of `dot`, as `presk dump --stage
-/// kernel` prints them under `how` (`--realize R` or `--plan @P`).
-fn derivative_kernels(case: &Case, how: &[&str]) -> Vec<String> {
+/// kernel` prints them under `how` (`--realize R` or `--plan @P`), and
+/// whether the entry has a kernel of `dot` at all (a gradient whose
+/// contractions are all `ein`s, as `window_grad.psk`'s, D222, has none).
+fn derivative_kernels(case: &Case, how: &[&str]) -> (Vec<String>, bool) {
     let mut all: Vec<&str> = vec!["dump", "--stage", "kernel", &case.file, "--entry", &case.entry];
     all.extend(case.args.iter().map(|s| s.as_str()));
     all.extend(how);
@@ -1026,8 +1028,9 @@ fn derivative_kernels(case: &Case, how: &[&str]) -> Vec<String> {
             k.push('\n');
         }
     }
+    let dot = kernels.iter().any(|k| k.starts_with("kernel dot"));
     kernels.retain(|k| k.starts_with("kernel dot_vjp"));
-    kernels
+    (kernels, dot)
 }
 
 /// C1 and C2 under the plan `presk plan` gives with the frozen profile, on
@@ -1040,6 +1043,8 @@ fn derivative_kernels(case: &Case, how: &[&str]) -> Vec<String> {
 /// Since 0.10.0 step 1 the plans of the two gradients, `mse_grad` and
 /// `loss_grad`, state layouts of the derivatives of `dot`, and at least one
 /// of their kernels is not its default: C1 under a plan that tiles them.
+/// A gradient with no kernel of `dot` (`window_grad.psk`'s, whose
+/// contractions are `ein`s, D222) has none of its derivatives to lay out.
 /// `make c-conformance`.
 #[test]
 #[ignore]
@@ -1061,11 +1066,16 @@ fn every_entry_under_its_plan_computes_the_native_backends_bits() {
                 let plan = dir.with_extension("plan.json");
                 plan_of(&case.file, &case.entry, &case.args, realize, &plan);
                 if case.entry.ends_with("_grad") && realize != MIXED {
-                    let (bare, tiled) = (derivative_kernels(&case, &["--realize", realize]), derivative_kernels(&case, &["--plan", &format!("@{}", plan.display())]));
-                    assert!(!bare.is_empty() && bare.len() == tiled.len(), "{} {label}: {} derivative kernels bare, {} planned", case.entry, bare.len(), tiled.len());
-                    let moved = bare.iter().zip(&tiled).filter(|(a, b)| a != b).count();
-                    assert!(moved > 0, "{} {label}: the plan leaves every derivative of `dot` at its default", case.entry);
-                    eprintln!("{} {label}: the plan lays out {moved} of {} derivative kernels", case.entry, bare.len());
+                    let ((bare, dot), (tiled, _)) = (derivative_kernels(&case, &["--realize", realize]), derivative_kernels(&case, &["--plan", &format!("@{}", plan.display())]));
+                    if dot {
+                        assert!(!bare.is_empty() && bare.len() == tiled.len(), "{} {label}: {} derivative kernels bare, {} planned", case.entry, bare.len(), tiled.len());
+                        let moved = bare.iter().zip(&tiled).filter(|(a, b)| a != b).count();
+                        assert!(moved > 0, "{} {label}: the plan leaves every derivative of `dot` at its default", case.entry);
+                        eprintln!("{} {label}: the plan lays out {moved} of {} derivative kernels", case.entry, bare.len());
+                    } else {
+                        assert!(tiled.is_empty(), "{} {label}: no kernel of `dot`, {} derivatives of it planned", case.entry, tiled.len());
+                        eprintln!("{} {label}: no kernel of `dot`, none of its derivatives to lay out", case.entry);
+                    }
                 }
                 let band = if realize == MIXED { "bf16" } else { realize };
                 both_weights(&format!("{} {label}, planned", case.entry), &case, &planned(&plan, band), &[], &dir)

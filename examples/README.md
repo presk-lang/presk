@@ -88,7 +88,35 @@ vocabularies, pairs), `corpus/nlp/data/*.json` (the vocabulary) and
 ## `coverage/`: the MLPerf architectures
 
 `coverage/bert.psk` (BERT-large), `coverage/llama.psk` (the Llama 2
-decoder) and `coverage/llama3.psk` (Llama 3.2 1B). Read by `make coverage`,
+decoder), `coverage/llama3.psk` (Llama 3.2 1B), `coverage/resnet20.psk`
+(ResNet-20 on CIFAR-10, BatchNorm's running statistics as states, trained
+by `optimizer sgd`; plan 0.19.0 step 3, its step of record by
+`experiments/vision/resnet20_step.py`) and `coverage/resnet50.psk`
+(ResNet-50 v1.5, MLPerf's inference model with its BatchNorm folded, on
+the weights `experiments/vision/onnx_to_pskd.py` converts; plan 0.19.0
+step 4, its checks by `experiments/vision/resnet50_check.py` and
+`experiments/vision/cb7.sh`), `coverage/yolo11.psk` (YOLO11-L, Ultralytics'
+model at scale `l`, its BatchNorm's running statistics as states, the
+image's grid the constants `HN` and `WN`; plan 0.19.0 step 5, its weights
+and checks by `experiments/vision/yolo11_check.py` in `.venv-yolo`) and
+`coverage/whisper.psk` (Whisper Large v3, encoder and decoder, its logits
+read with teacher forcing; plan 0.19.0 step 5, its weights by
+`experiments/llama/hf_to_pskd.py --map whisper`, its features by
+`experiments/speech/whisper_to_pskd.py`, its checks by
+`experiments/speech/whisper_check.py`; its entries `Encoder.apply` and
+`decode`, the decoder on given encoder states, run the two halves apart
+through the exact reference, plan 0.19.0 step 7's `experiments/cb5.sh`),
+`coverage/bert_squad.psk`
+(BERT-large on SQuAD 1.1, bert.psk's network imported, its entries and its
+fine-tuning's `training run`; plan 0.19.0 step 6, its weights by
+`experiments/squad/bert_to_pskd.py`, its features by
+`experiments/squad/squad_to_pskd.py`, its checks by
+`experiments/squad/bert_check.py`) and `coverage/llama31.psk` (Llama 3.1 8B
+Instruct, llama3.psk's architecture at 8B's configuration with its own head;
+plan 0.19.0 step 6, its weights by `experiments/llama/hf_to_pskd.py --map
+llama31`, its checks by `experiments/llama/llama31_check.py`; its entry
+`block`, one decoder block, runs block 0 through the exact reference, plan
+0.19.0 step 7's `experiments/cb5.sh`). Read by `make coverage`, `cb5`, `cb6`,
 `bert`, `llama`, `llama3`, `llama3-budget`, `pytorch-decoder`, the scripts
 of `experiments/` and `experiments/llama/`, and the tests of the native
 backend, the parameters, the memory count, the explain documents and the C
@@ -139,7 +167,15 @@ The scripts that run them stay in `../experiments/`.
   `tests/data/split_grad.psk`, `tests/data/stack_dropout_grad.psk`,
   `tests/data/stack_grad.psk`, `tests/data/stack_keys.psk`,
   `tests/data/stack_none.psk`, `tests/data/stack_prefix_grad.psk`,
-  `tests/data/terms.psk`.
+  `tests/data/terms.psk`, `tests/data/window_grad.psk` (plan 0.19.0
+  step 1: `window`'s one- and two-dimensional convolutions and their
+  adjoints, also in the test set of `tests/plan/entries.txt`), and
+  `tests/data/assumed_facts.psk` (the same step: static assertions the
+  other facts do not entail, taken as facts of their file), and
+  `tests/data/pool_grad.psk` (plan 0.19.0 step 2: `max` and `min` over an
+  axis, ResNet-50's and YOLO11's pools, a dilated one, YOLO's upsampling
+  by `repeat` and a running max over a causal mask, with their adjoints,
+  also in the test set).
 - `tests/plan/`: realization plans (`tests/plan/default.json`,
   `tests/plan/attention.json`, `tests/plan/tutorial-typed.json`,
   `tests/plan/two_dots.json`, and `tests/plan/mixed-realization.json`, under
@@ -154,7 +190,9 @@ The scripts that run them stay in `../experiments/`.
   `tests/plan/two_dots.psk`.
 - `tests/train/`: regressions for `presk train`,
   `tests/train/mlp_regression.psk`, `tests/train/dropout_reg.psk` and its
-  gradient `tests/train/dropout_reg_grad.psk`, on `tests/train/reg.txt` and
+  gradient `tests/train/dropout_reg_grad.psk`, and `tests/train/bn_sgd.psk`
+  (plan 0.19.0 step 3: `batch_norm` and its states, `optimizer sgd`, also
+  in the test set of `tests/plan/entries.txt`), on `tests/train/reg.txt` and
   `tests/train/reg.psk.d`.
 - `tests/quant/odd.psk`, `tests/quant/split.psk`: odd widths for the `int4`
   kernels, and a quantised parameter read through `split`.
@@ -198,6 +236,10 @@ The scripts that run them stay in `../experiments/`.
 - `tests/precision/heads.psk`: a parameter per way its readers contract it
   (`crates/presk-precision/tests/menu.rs`; a string in the test before
   D199).
+- `tests/precision/batch.psk`: an entry over a batch axis, calibrated with
+  `--dim B=4` beside `--samples 4`, whose count of one sample's elements and
+  whose held-out samples bind the batch's dimension to their own slice
+  (D228, `crates/presk-cli/tests/calibrate_batch.rs`).
 
 One test builds its program instead of reading it: `chain_source(n)` in
 `crates/presk-interp/tests/run.rs` writes a chain of `n` links for each `n`

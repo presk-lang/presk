@@ -11,7 +11,13 @@
 //! type-checker bound it, to the leading axes of the argument whose parameter
 //! has it. An operation whose condition on dimensions fails refuses the entry
 //! (`E7003`, at the operation's span): `mean` over no element, `mean axis a`
-//! over an axis of length 0, a selection outside its axis, and `embed`,
+//! over an axis of length 0, a max or a min over an axis of length 0 (plan
+//! 0.19.0 step 2, D223), a selection outside its axis, a `window` with
+//! no position (plan 0.19.0 step 1, D222: the checker refuses a window whose
+//! position its facts do not entail, so that a checked program meets this
+//! only where a call's dimensions are left undetermined or a command binds
+//! dimensions without checking the file's facts; kept as the run's guard),
+//! and `embed`,
 //! `cross_entropy`, `argmax` and `sample` with no index below `V`; a
 //! derivative takes its operation's condition. So does an entry a type of
 //! whose parameters has no value (indices below 0 in a tensor that has
@@ -218,7 +224,7 @@ impl Walk<'_> {
             let c = match &l.rhs {
                 Rhs::Prim { op, args } => {
                     let ops: Vec<CTy> = args.iter().map(|v| ty(&env, v)).collect();
-                    if let Some(why) = undefined(op, &ops) {
+                    if let Some(why) = undefined(op, &ops, &frame) {
                         let name = |v: DimVar| self.elab.dim_name(v);
                         let source = source_name(&f.name);
                         let at = if source == self.entry { String::new() } else { format!("in `{source}`, ") };
@@ -310,7 +316,7 @@ fn shape(t: &CTy) -> Option<&CShape> {
 }
 
 /// Where `op` is undefined at the operands' types: what, and the length.
-fn undefined(op: &PrimOp, ops: &[CTy]) -> Option<Why> {
+fn undefined(op: &PrimOp, ops: &[CTy], frame: &Frame) -> Option<Why> {
     let empty_axis = |s: &CShape| s.axes.iter().find(|a| a.len == Some(0)).cloned();
     let at = |what: String, a: &Ax| Some(Why { what, expr: a.expr.clone(), len: a.len.unwrap_or(0) as i128 });
     let named = |a: &Ax| a.name.as_deref().map_or_else(|| "an unnamed axis".to_string(), |n| format!("the axis `{n}`"));
@@ -343,9 +349,29 @@ fn undefined(op: &PrimOp, ops: &[CTy]) -> Option<Why> {
         CTy::Idx { bound: Some(0), bound_expr, .. } => Some(Why { what: format!("{what} has no row to read: its indices are below 0"), expr: Some(bound_expr.clone()), len: 0 }),
         _ => None,
     };
+    // A window with no position (D222): the dilated window longer than the
+    // padded axis. Its derivative reads the axis on its template.
+    let window = |what: &str, t: Option<&CTy>, w: &presk_core::ir::Window| {
+        let a = axis(shape(t?)?, &w.axis)?;
+        let n = a.len? as i128;
+        let (k, p0, p1) = (frame.eval(&w.k)? as i128, frame.eval(&w.pad.0)? as i128, frame.eval(&w.pad.1)? as i128);
+        let d = w.dilation as i128;
+        (n + p0 + p1 < d * (k - 1) + 1).then_some(())?;
+        Some(Why { what: format!("{what} has no position: a window of {k} at dilation {d} spans {}, the axis `{}` padded by ({p0}, {p1}) has {}", d * (k - 1) + 1, w.axis, n + p0 + p1), expr: a.expr.clone(), len: n })
+    };
     match op {
+        PrimOp::Window(w) => window(&format!("`window axis {}`", w.axis), ops.first(), w),
+        PrimOp::WindowVjp(w) => window(&format!("the derivative of `window axis {}`", w.axis), ops.first(), w),
         PrimOp::MeanAll => mean_all("`mean`", ops.first()),
         PrimOp::Mean { axis: a } => mean_axis(&format!("`mean axis {a}`"), ops.first(), a),
+        // A max over an axis of length 0 has no element to give (D223); with
+        // a mask, every row is empty there, which the run's mask also stops.
+        PrimOp::MaxAxis { axis: a } | PrimOp::MinAxis { axis: a } | PrimOp::MaxIndicator { axis: a } | PrimOp::MinIndicator { axis: a } => {
+            let x = axis(shape(ops.first()?)?, a)?;
+            (x.len == Some(0)).then_some(())?;
+            let word = if matches!(op, PrimOp::MaxAxis { .. } | PrimOp::MaxIndicator { .. }) { "max" } else { "min" };
+            at(format!("`{word} axis {a}` takes the {word} over the axis `{a}`, of length 0"), x)
+        }
         PrimOp::IndexConst { axis: a, index: i } => index(&format!("`[{a}: {i}]`"), ops.first(), a, *i),
         PrimOp::Embed => bound("`embed`", ops.get(1)),
         PrimOp::CrossEntropy => last("`cross_entropy`", ops.first()),

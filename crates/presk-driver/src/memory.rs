@@ -415,6 +415,12 @@ pub struct StepMemory {
     pub moments: usize,
     pub gradients: usize,
     pub others: usize,
+    /// Of the parameters, the model's states (plan 0.19.0 step 3, D224):
+    /// leaves of the tree the loop holds, which the gradient does not
+    /// reach and the forward pass updates.
+    pub states: usize,
+    /// The optimizer's rule, `adamw` or `sgd`: what its state is.
+    pub optimizer: String,
     /// What the gradient's forward sweep made that is still live where its
     /// reverse sweep starts, at the first operation that reads the seed
     /// cotangent: the values kept for the backward pass.
@@ -439,8 +445,12 @@ fn arg_bytes(rec: &Recording, arg: usize) -> usize {
 /// gradient (`value_vjp`) runs on `θ`, a key, the batch and the seed while
 /// the loop holds the optimizer's state; the learning rate while it holds
 /// `θ`, the state and the gradient; the update (`adamw.step`) on all three.
-pub fn step_of(remat: presk_core::ad::Remat, calls: &[crate::layout::StepCall], file: &std::path::Path, realize: &presk_rt::Realization) -> Option<StepMemory> {
+pub fn step_of(remat: presk_core::ad::Remat, calls: &[crate::layout::StepCall], file: &std::path::Path, realize: &presk_rt::Realization, state_paths: &[String]) -> Option<StepMemory> {
     let (vv, lr, up) = (calls.first()?, calls.get(1)?, calls.get(2)?);
+    // A state is a parameter of the tree, in the default type as every
+    // parameter of a step is (`presk_train::refuse_params`).
+    let states = vv.hosted.params.iter().filter(|(p, _)| state_paths.contains(p)).map(|(_, n)| n * realize.default.bytes()).sum();
+    let optimizer = up.func.strip_suffix(".step").unwrap_or(&up.func).to_string();
     let mems: Vec<Memory> = calls.iter().map(|c| of(&c.func, &c.dims, &c.hosted, file, realize)).collect::<Option<_>>()?;
     let (rv, ru) = (vv.hosted.counted()?, up.hosted.counted()?);
     let params = arg_bytes(rv, 0);
@@ -491,7 +501,7 @@ pub fn step_of(remat: presk_core::ad::Remat, calls: &[crate::layout::StepCall], 
         }
     };
     let _ = lr;
-    Some(StepMemory { remat, calls: mems, params, moments, gradients, others, kept, reverse_at, phases, peak, peak_call, terms })
+    Some(StepMemory { remat, calls: mems, params, moments, gradients, others, states, optimizer, kept, reverse_at, phases, peak, peak_call, terms })
 }
 
 /// The objective of the file's training run, by its name in PSK-Core, when
@@ -554,7 +564,8 @@ pub fn step(o: &StepOptions, report: &mut dyn Report) -> Result<Vec<StepMemory>>
                 return Err(Stop(1));
             }
         };
-        match step_of(remat, &calls, o.file, &plan.realization) {
+        let state_paths = typed.training.first().map(|r| prog.state_paths(&r.model)).unwrap_or_default();
+        match step_of(remat, &calls, o.file, &plan.realization, &state_paths) {
             Some(s) => out.push(s),
             None => {
                 report.line("presk memory --step: a call of the step could not be recorded");

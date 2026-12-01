@@ -640,7 +640,11 @@ impl<'p> KernelBackend<'p> {
     fn filled(&mut self, x: f64, n: usize) -> Buf {
         let d = self.dtype;
         if !self.filled.contains_key(&(d, n, x.to_bits())) {
-            let b = self.of(d, &vec![x; n]);
+            // In `f64` the buffer is the vector itself, not a copy of it: a
+            // buffer of zeros is then pages the system maps as they are
+            // first written, and one never written costs no memory (plan
+            // 0.19.0 step 6, D227: the zeros a checkpoint is read against).
+            let b = if d == Dtype::F64 { Buf::F64(vec![x; n].into()) } else { self.of(d, &vec![x; n]) };
             self.filled.insert((d, n, x.to_bits()), b);
         }
         self.filled[&(d, n, x.to_bits())].clone()
@@ -1595,6 +1599,18 @@ impl<'p> KernelBackend<'p> {
                 Value::Idx { t, .. } => self.tensor_prim(op, &[t]),
                 other => err("E7001", format!("real: cannot inject a {}", other.kind())),
             },
+            // A mask of `true` (D223), a pool's.
+            PrimOp::Ones { ty: Ty::Truth(s) } => {
+                let axes = self.axes_of(s, dims)?;
+                let dtype = self.dtype;
+                let t = self.tick();
+                let layout = self.lowered_layout(&NestKind::Other)?;
+                self.tock(Phase::Layout, t, || 0);
+                let t = self.tick();
+                let key = format!("ones mask|{dtype}|{}|{}", layout.key(), lower::show(&axes));
+                self.tock(Phase::Key, t, || 0);
+                self.launch(key, move || Ok(lower::fill_true(&axes, dtype)), &[], true)
+            }
             PrimOp::Zeros { ty: t } | PrimOp::Ones { ty: t } => {
                 let axes = self.axes_of(shape_of(t)?, dims)?;
                 let value = if matches!(op, PrimOp::Zeros { .. }) { 0.0 } else { 1.0 };
@@ -1817,6 +1833,14 @@ impl<'p> KernelBackend<'p> {
             PrimOp::Slice { axis, lo, hi } | PrimOp::SliceVjp { axis, lo, hi } if lo.as_nat().is_none() || hi.as_nat().is_none() => {
                 let (l, h) = (DimExpr::nat(self.dim(lo, dims)?), DimExpr::nat(self.dim(hi, dims)?));
                 let concrete = if matches!(op, PrimOp::Slice { .. }) { PrimOp::Slice { axis: axis.clone(), lo: l, hi: h } } else { PrimOp::SliceVjp { axis: axis.clone(), lo: l, hi: h } };
+                self.prim_on(&concrete, args, ty, dims)
+            }
+            // So does a window's length and padding (D222).
+            PrimOp::Window(w) | PrimOp::WindowVjp(w) if w.k.as_nat().is_none() || w.pad.0.as_nat().is_none() || w.pad.1.as_nat().is_none() => {
+                let mut c = w.clone();
+                c.k = DimExpr::nat(self.dim(&w.k, dims)?);
+                c.pad = (DimExpr::nat(self.dim(&w.pad.0, dims)?), DimExpr::nat(self.dim(&w.pad.1, dims)?));
+                let concrete = if matches!(op, PrimOp::Window(_)) { PrimOp::Window(c) } else { PrimOp::WindowVjp(c) };
                 self.prim_on(&concrete, args, ty, dims)
             }
             // ----- everything else: unary on trees / hyperparameters, or a kernel -----

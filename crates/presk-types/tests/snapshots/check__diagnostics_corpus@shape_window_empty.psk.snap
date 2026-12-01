@@ -1,0 +1,14 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_window_empty.psk
+---
+[E2017] Error: the window has no position: `k: 7` does not fit in an axis of length `4`
+   ,-[ examples/tests/diag/shape_window_empty.psk:3:32 ]
+   |
+ 3 | fn f(x : ℝ[t: 4]) -> ℝ[] = sum(window(axis t, k: 7, pad = (1, 1), x))
+   |                                ^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^  
+   |                                                  `-------------------- the dilated window spans 7, the padded axis 6
+   | 
+   | Note: a window has a position when N + p0 + p1 ≥ d·(K − 1) + 1
+---'

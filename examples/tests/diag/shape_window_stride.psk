@@ -1,0 +1,6 @@
+-- E1007: a window's stride is a positive constant (plan 0.19.0 step 1,
+-- D222): its length is a floor by the stride, and the position it reads,
+-- `s·i + d·k − p0`, is affine in the window's two axes.
+dim S
+
+fn f(x : ℝ[t: 8]) -> ℝ[] = sum(window(axis t, k: 2, stride = S, x))

@@ -1,0 +1,16 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_pool_padding.psk
+---
+[E2018] Error: position 0 of the pool along `t` reads only padding
+   ,-[ examples/tests/diag/shape_pool_padding.psk:4:32 ]
+   |
+ 4 | fn f(x : ℝ[t: 6]) -> ℝ[t: 4] = max_pool(axis t, k: 3, stride = 2, pad = (3, 0), x)
+   |                                ^^^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^^^  
+   |                                                         `--------------------------- it reads -3, -2, -1 of an axis of length 6
+   | 
+   | Help: pad by at most d·(K − 1) = 2 on each side
+   | 
+   | Note: a pool's padding holds no value: the max is over the positions its window reads inside the axis, and a window of padding alone has none
+---'

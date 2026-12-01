@@ -1,4 +1,8 @@
--- E1004: an assertion on a symbolic dimension is checked for every value in ℕ.
+-- E1004: an assertion on a symbolic dimension is a fact of its file (D222).
+-- The first follows from the bound and is a check; the second does not and
+-- is assumed, an obligation at every call and at the run's dimensions; the
+-- third contradicts the bound and is refused.
 dim T <= 1024
 static assert T <= 4096
 static assert T % 2 == 0
+static assert T >= 2048

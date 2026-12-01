@@ -722,6 +722,39 @@ impl Realization {
         }
     }
 
+    /// [`Realization::store_params`] for an executor that runs no kernel,
+    /// whose arguments are zeros of their shapes (`presk plan`'s captures):
+    /// each parameter `params` types made zeros of its type, the buffer
+    /// its storage is, instead of converted from the value given. The
+    /// conversion read every leaf through `f64`, a stacked leaf flattened
+    /// first, for numbers nothing reads (plan 0.19.0 step 6, D227: 67 GB and
+    /// five minutes to plan Llama 3.1 8B's logits). A realization that
+    /// quantises is stored as `store_params` stores it.
+    pub fn store_params_as_zeros(&self, args: &mut [Value]) -> Result<()> {
+        if !self.quant.is_empty() || self.params.is_empty() {
+            return self.store_params(args);
+        }
+        let Some(theta @ Value::Record(_)) = args.first_mut() else {
+            return err("E7001", "the realization stores parameters in their own types, and this entry's first argument is not a parameter tree");
+        };
+        self.check_params(Some(theta))?;
+        fn go(v: &mut Value, path: &str, params: &BTreeMap<String, Dtype>) {
+            let join = |n: &str| if path.is_empty() { n.to_string() } else { format!("{path}.{n}") };
+            match v {
+                Value::Record(fs) => fs.iter_mut().for_each(|(n, x)| go(x, &join(n), params)),
+                Value::Tuple(xs) => xs.iter_mut().enumerate().for_each(|(i, x)| go(x, &join(&i.to_string()), params)),
+                Value::Real(t) => {
+                    if let Some(d) = params.get(path) {
+                        t.data = Buf::zeros(*d, t.numel());
+                    }
+                }
+                _ => {}
+            }
+        }
+        go(theta, "", &self.params);
+        Ok(())
+    }
+
     /// An entry's arguments as this realization realizes them (item 1):
     /// every real leaf converted to the default type, but the parameters
     /// `params` types converted to theirs from the values given, not from
@@ -1432,12 +1465,55 @@ pub fn save_params(path: &Path, model: &str, theta: &Value) -> Result<()> {
 /// the tree, not copied (0.17.0 step 7, D180: Llama 3.2 1B's parameters are
 /// 9.9 GB in `f64`, and each copy was one more).
 pub fn load_params(path: &Path, template: &Value) -> Result<Value> {
+    load_params_stored(path, template, &BTreeMap::new())
+}
+
+/// [`load_params`], each parameter that `stored` gives the type its file
+/// holds it in, `f32` or `bf16`, read in that type and not widened: the
+/// numbers are the same, and a realization that stores the parameter in
+/// that type takes the buffer as it is (plan 0.19.0 step 6, D227: Llama 3.1
+/// 8B's parameters, 16 GB in its checkpoint's `bf16`, were 64 GB once read).
+/// The leaves are read one after the other, so that the file's bytes are
+/// never held whole beside them.
+pub fn load_params_stored(path: &Path, template: &Value, stored: &BTreeMap<String, Dtype>) -> Result<Value> {
     let mut r = Reader::open(path)?.with_layout(params_layout(template)?)?;
     if r.is_empty() {
         return err("E9003", format!("{}: no sample", path.display()));
     }
-    let d = r.get(0)?;
-    params_from_owned(template, d)
+    let paths = quant::param_paths(template);
+    let keep = |k: usize, e: presk_data::Enc| {
+        let want = match e {
+            presk_data::Enc::F32 => Dtype::F32,
+            presk_data::Enc::Bf16 => Dtype::BF16,
+            _ => return false,
+        };
+        paths.get(k).and_then(|p| stored.get(p)) == Some(&want)
+    };
+    let mut leaves = r.params_leaves(0, keep)?.into_iter();
+    let v = params_from_leaves(template, &mut leaves)?;
+    if leaves.next().is_some() {
+        return err("E9005", "the checkpoint does not have the structure of the model's parameters");
+    }
+    Ok(v)
+}
+
+/// The tree of `template`'s shape, its leaves taken in order.
+fn params_from_leaves(template: &Value, leaves: &mut impl Iterator<Item = presk_data::Reals>) -> Result<Value> {
+    match template {
+        Value::Record(fs) => Ok(Value::Record(fs.iter().map(|(n, t)| Ok((n.clone(), params_from_leaves(t, leaves)?))).collect::<Result<_>>()?)),
+        Value::Tuple(ts) => Ok(Value::Tuple(ts.iter().map(|t| params_from_leaves(t, leaves)).collect::<Result<_>>()?)),
+        Value::Real(t) => {
+            let n = t.numel();
+            let data = match leaves.next() {
+                Some(presk_data::Reals::F64(xs)) if xs.len() == n => Buf::F64(xs.into()),
+                Some(presk_data::Reals::F32(xs)) if xs.len() == n => Buf::F32(xs.into()),
+                Some(presk_data::Reals::Bf16(xs)) if xs.len() == n => Buf::Bf16(xs.into()),
+                _ => return err("E9005", "the checkpoint does not have the structure of the model's parameters"),
+            };
+            Ok(Value::Real(Tensor { axes: t.axes.clone(), data }))
+        }
+        other => err("E9005", format!("a parameter tree holds no {}", other.kind())),
+    }
 }
 
 /// The layout of a parameter tree, [`params_to_data`]'s without the values.
@@ -1450,12 +1526,3 @@ fn params_layout(v: &Value) -> Result<DataLayout> {
     }
 }
 
-/// [`params_from_data`] taking the sample, whose numbers become the tree's.
-fn params_from_owned(template: &Value, d: presk_data::Value) -> Result<Value> {
-    match (template, d) {
-        (Value::Record(fs), presk_data::Value::Record(ds)) if fs.len() == ds.len() => Ok(Value::Record(fs.iter().zip(ds).map(|((n, t), (_, x))| Ok((n.clone(), params_from_owned(t, x)?))).collect::<Result<_>>()?)),
-        (Value::Tuple(ts), presk_data::Value::Tuple(ds)) if ts.len() == ds.len() => Ok(Value::Tuple(ts.iter().zip(ds).map(|(t, x)| params_from_owned(t, x)).collect::<Result<_>>()?)),
-        (Value::Real(t), presk_data::Value::Real(xs)) if t.numel() == xs.len() => Ok(Value::Real(Tensor { axes: t.axes.clone(), data: Buf::F64(xs.into()) })),
-        _ => err("E9005", "the checkpoint does not have the structure of the model's parameters"),
-    }
-}

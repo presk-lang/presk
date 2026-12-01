@@ -131,6 +131,51 @@ pub(crate) fn prim_vjp(e: &mut Emit, op: &PrimOp, args: &[VarId], tys: &[Ty], y:
                 vec![]
             }
         }
+        // A window's cotangent is added back into the positions it read
+        // (the overlap-add); that adjoint is linear in its cotangent, and
+        // its own adjoint is the window again.
+        PrimOp::Window(w) => {
+            if differentiable(&tys[0]) {
+                vec![(0, e.prim(tys[0].clone(), PrimOp::WindowVjp(w.clone()), vec![args[0], ct], span))]
+            } else {
+                vec![]
+            }
+        }
+        PrimOp::WindowVjp(w) => vec![(1, e.prim(tys[1].clone(), PrimOp::Window(w.clone()), vec![ct], span))],
+        // A max over an axis (D223): the cotangent goes to the position whose
+        // value it gives, the last of equal maxima, through an indicator
+        // that has no derivative of its own; a mask carries no cotangent.
+        PrimOp::MaxAxis { axis } | PrimOp::MinAxis { axis } => {
+            if !differentiable(&tys[0]) {
+                return Ok(vec![]);
+            }
+            let at = if matches!(op, PrimOp::MaxAxis { .. }) { PrimOp::MaxIndicator { axis: axis.clone() } } else { PrimOp::MinIndicator { axis: axis.clone() } };
+            let ind = e.prim(tys[0].clone(), at, args.to_vec(), span);
+            let cb = e.prim(tys[0].clone(), PrimOp::BroadcastLike, vec![ct, args[0]], span);
+            vec![(0, mul(e, cb, ind, &tys[0]))]
+        }
+        // `repeat`'s cotangent is read as `n` copies of the axis, which are
+        // summed: a split of the axis, a retag, and a sum over the copies.
+        PrimOp::Repeat { axis, n } => {
+            if !differentiable(&tys[0]) {
+                return Ok(vec![]);
+            }
+            let Some(sh) = tys[0].shape() else {
+                return Err(format!("`repeat` along `{axis}` of a value that is not a tensor"));
+            };
+            let Some(p) = sh.axes.iter().position(|x| x.name.as_deref() == Some(axis.as_str())) else {
+                return Err(format!("`repeat` along `{axis}`: the operand has no such axis"));
+            };
+            let mut copies = format!("{axis}_copies");
+            while sh.axes.iter().any(|x| x.name.as_deref() == Some(copies.as_str())) {
+                copies.push('_');
+            }
+            let len = sh.axes[p].len.clone();
+            let mut split = sh.clone();
+            split.axes.insert(p + 1, presk_types::ty::Axis { name: Some(copies.clone()), len: presk_types::dim::DimExpr::nat(*n) });
+            let parts = e.prim(Ty::Real(split), PrimOp::SplitAxes { a: axis.clone(), n1: axis.clone(), l1: len, n2: copies.clone(), l2: presk_types::dim::DimExpr::nat(*n) }, vec![ct], span);
+            vec![(0, e.prim(tys[0].clone(), PrimOp::Sum { axis: copies }, vec![parts], span))]
+        }
         PrimOp::Concat { axis } => {
             let len = |t: &Ty| t.shape().and_then(|s| s.axes.iter().find(|x| x.name.as_deref() == Some(axis.as_str()))).map(|x| x.len.clone());
             let (Some(m), Some(n)) = (len(&tys[0]), len(&tys[1])) else {
@@ -141,7 +186,7 @@ pub(crate) fn prim_vjp(e: &mut Emit, op: &PrimOp, args: &[VarId], tys: &[Ty], y:
             vec![(0, c0), (1, c1)]
         }
         // Hyperparameters and indices carry no adjoint.
-        PrimOp::Real | PrimOp::Argmax | PrimOp::Sample | PrimOp::OneHot | PrimOp::Positions { .. } | PrimOp::CausalMask { .. } => vec![],
+        PrimOp::Real | PrimOp::Argmax | PrimOp::Sample | PrimOp::OneHot | PrimOp::Positions { .. } | PrimOp::CausalMask { .. } | PrimOp::MaxIndicator { .. } | PrimOp::MinIndicator { .. } => vec![],
         PrimOp::Pi | PrimOp::Zeros { .. } | PrimOp::Ones { .. } | PrimOp::Normal { .. } | PrimOp::XavierUniform { .. } | PrimOp::SplitKey { .. } | PrimOp::DropoutMask => vec![],
         PrimOp::Dot | PrimOp::Matmul => {
             let ca = e.prim(tys[0].clone(), PrimOp::DotVjpL, vec![ct, args[1]], span);

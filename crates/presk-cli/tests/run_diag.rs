@@ -1,6 +1,7 @@
 //! `examples/tests/diag/run_*.psk`: an entry refused at the dimensions where an
-//! operation of its body is undefined (`E7003`, plan 0.10.0 step 7b), through
-//! the binary. Each file's header names its commands: `--   presk …`, each
+//! operation of its body is undefined (`E7003`, plan 0.10.0 step 7b), or where
+//! a static assertion of its file is false (`E7001`, plan 0.19.0 step 1,
+//! D222), through the binary. Each file's header names its commands: `--   presk …`, each
 //! refused, and `-- setup: presk …`, run first, which must succeed; `$OUT`
 //! is a scratch directory. Every command runs as written, on the reference
 //! interpreter, and again on the kernel backend and natively; a `presk run`
@@ -23,7 +24,7 @@ fn presk(args: &[String]) -> Output {
 fn report(o: &Output, what: &str) -> String {
     let err = String::from_utf8_lossy(&o.stderr).to_string();
     assert_eq!(o.status.code(), Some(1), "{what}: exit {:?}\n{err}", o.status.code());
-    let at = err.find("[E7003]").unwrap_or_else(|| panic!("{what}: no E7003\n{err}"));
+    let at = err.find("[E7003]").or_else(|| err.find("[E7001]")).unwrap_or_else(|| panic!("{what}: no E7003 or E7001\n{err}"));
     err[at..].to_string()
 }
 

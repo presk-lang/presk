@@ -342,6 +342,9 @@ pub(crate) enum Of {
 /// The rule a reverse sweep differentiates a `let` by: its operation.
 fn adjoint_rule(rhs: &Rhs) -> String {
     match rhs {
+        // A max over an axis is not the elementwise `max` (D223).
+        Rhs::Prim { op: PrimOp::MaxAxis { .. }, .. } => "max_axis".into(),
+        Rhs::Prim { op: PrimOp::MinAxis { .. }, .. } => "min_axis".into(),
         Rhs::Prim { op, .. } => op.name().split([' ', '[']).next().unwrap_or("").to_string(),
         Rhs::Call { .. } => "call".into(),
         Rhs::Fold { .. } => "fold".into(),
@@ -658,8 +661,15 @@ impl Ad {
             types.insert(nv, p.ty.clone());
             params.push(Param { var: nv, name: p.name.clone(), ty: p.ty.clone() });
         }
+        // A function that writes states (D224) returns `(value, writes)`:
+        // its cotangent is the value's, and the writes get none.
+        let aux = prog.writes.contains_key(&src.name);
+        let seed = match (aux, &src.ret) {
+            (true, Ty::Tuple(parts)) => parts[0].clone(),
+            _ => src.ret.clone(),
+        };
         let ct_param = e.fresh();
-        params.push(Param { var: ct_param, name: "ct".into(), ty: src.ret.clone() });
+        params.push(Param { var: ct_param, name: "ct".into(), ty: seed });
         let rn = |rename: &HashMap<VarId, VarId>, v: &VarId| *rename.get(v).unwrap_or(v);
         // Closures defined in the body, for `apply`.
         let mut closures: HashMap<VarId, (FuncId, Vec<VarId>)> = HashMap::new();
@@ -713,7 +723,11 @@ impl Ad {
         let mut folds: HashMap<VarId, BuiltFold> = HashMap::new();
         // Reverse sweep.
         let mut adj: HashMap<VarId, VarId> = HashMap::new();
-        adj.insert(rn(&rename, &src.body.result), ct_param);
+        let seeded = match src.body.lets.iter().find(|l| l.var == src.body.result).map(|l| &l.rhs) {
+            Some(Rhs::Tuple(vs)) if aux => vs[0],
+            _ => src.body.result,
+        };
+        adj.insert(rn(&rename, &seeded), ct_param);
         for l in src.body.lets.iter().rev() {
             let y = rn(&rename, &l.var);
             let Some(ct) = adj.get(&y).copied() else { continue };
@@ -778,6 +792,11 @@ impl Ad {
                     let gv = self.vjp_of(prog, *g);
                     let gsrc = prog.func(*g).clone();
                     let mut a = args.clone();
+                    // A callee that writes states takes its value's cotangent.
+                    let ct = match (prog.writes.contains_key(&gsrc.name), &l.ty) {
+                        (true, Ty::Tuple(parts)) => e.emit(parts[0].clone(), Rhs::Proj(ct, 0), span),
+                        _ => ct,
+                    };
                     a.push(ct);
                     // Adjoint types are the callee's parameter types, instantiated by the call.
                     let ptys: Vec<Ty> = gsrc.params.iter().map(|p| p.ty.subst(dim_args)).collect();
@@ -792,6 +811,8 @@ impl Ad {
                     vec![(x, e.prim(types[&x].clone(), PrimOp::SetElem { index: *i }, vec![z, ct], span))]
                 }
                 Rhs::Record(fields) => fields.iter().filter(|(_, v)| differentiable(&types[&rn(&rename, v)])).map(|(n, v)| (rn(&rename, v), e.emit(types[&rn(&rename, v)].clone(), Rhs::Field(ct, n.clone()), span))).collect(),
+                // A state is a constant to every gradient (D224).
+                Rhs::Field(x, name) if is_state(prog, &types[&rn(&rename, x)], name) => vec![],
                 Rhs::Field(x, name) => {
                     let x = rn(&rename, x);
                     let z = e.prim(types[&x].clone(), PrimOp::ZerosLike, vec![x], span);
@@ -905,5 +926,22 @@ impl Ad {
         }
         let r = src.body.result;
         (map.get(&r).or_else(|| rename.get(&r)).copied().unwrap_or(r), again)
+    }
+}
+
+/// Whether the field `name` of a tree of type `ty` is a state of its
+/// module (D224): through stacks, which keep their module's field names.
+fn is_state(prog: &Program, ty: &Ty, name: &str) -> bool {
+    use presk_types::ty::ModRef;
+    fn inst(r: &ModRef) -> Option<presk_types::ty::ModuleId> {
+        match r {
+            ModRef::Inst { def, .. } => Some(*def),
+            ModRef::Stack { inner, .. } => inst(inner),
+            ModRef::Compose(_) => None,
+        }
+    }
+    match ty {
+        Ty::Params(r) => inst(r).and_then(|m| prog.states.get(&m)).is_some_and(|s| s.iter().any(|n| n == name)),
+        _ => false,
     }
 }

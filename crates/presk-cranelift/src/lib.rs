@@ -493,7 +493,7 @@ fn collect_libm(stmts: &[Stmt], out: &mut Vec<&'static str>) {
                 expr(a, out);
             }
             Expr::Load(_, ix) | Expr::LoadI(_, ix) => ix.iter().for_each(|x| expr(x, out)),
-            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) => {
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) => {
                 expr(a, out);
                 expr(b, out);
             }
@@ -633,7 +633,7 @@ impl Gen<'_> {
             Expr::F(_) | Expr::I(_) => 0,
             Expr::Iv(v) => self.depth_of[*v],
             Expr::Si(v) => self.idepth_of[*v],
-            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::VBin(_, x, y) => self.depth_at(x).max(self.depth_at(y)),
+            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::ICmp(_, x, y) | Expr::VBin(_, x, y) => self.depth_at(x).max(self.depth_at(y)),
             Expr::Un(_, x) | Expr::ToF(x) | Expr::ToI(x) | Expr::VSplat(x) => self.depth_at(x),
             Expr::Select(c, x, y) => self.depth_at(c).max(self.depth_at(x)).max(self.depth_at(y)),
             Expr::Load(..) | Expr::LoadI(..) | Expr::VLoad(..) | Expr::Sv(_) | Expr::Vv(_) => usize::MAX,
@@ -1007,6 +1007,17 @@ impl Gen<'_> {
                     CmpOp::Eq => FloatCC::Equal,
                 };
                 self.b.ins().fcmp(cc, a, c)
+            }
+            Expr::ICmp(op, x, y) => {
+                let (a, c) = (self.gen_i(x), self.gen_i(y));
+                let cc = match op {
+                    CmpOp::Lt => IntCC::SignedLessThan,
+                    CmpOp::Le => IntCC::SignedLessThanOrEqual,
+                    CmpOp::Gt => IntCC::SignedGreaterThan,
+                    CmpOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                    CmpOp::Eq => IntCC::Equal,
+                };
+                self.b.ins().icmp(cc, a, c)
             }
             other => {
                 let i = self.gen_i(other);
@@ -1384,7 +1395,7 @@ impl Regs {
                 }
             }
             Expr::LoadI(_, ix) => ix.iter().for_each(|x| self.expr(x)),
-            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::VBin(_, x, y) => {
+            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::ICmp(_, x, y) | Expr::VBin(_, x, y) => {
                 self.expr(x);
                 self.expr(y);
             }
@@ -1499,7 +1510,7 @@ impl Access {
                     self.bad = true;
                 }
             }
-            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::VBin(_, x, y) => {
+            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::ICmp(_, x, y) | Expr::VBin(_, x, y) => {
                 self.expr(x);
                 self.expr(y);
             }
@@ -1519,7 +1530,7 @@ impl Access {
             Expr::Iv(v) => self.loops.contains(v),
             Expr::Si(v) => self.ints.contains(v),
             Expr::F(_) | Expr::I(_) => false,
-            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::VBin(_, x, y) => self.moves(x) || self.moves(y),
+            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::ICmp(_, x, y) | Expr::VBin(_, x, y) => self.moves(x) || self.moves(y),
             Expr::Un(_, x) | Expr::ToF(x) | Expr::ToI(x) | Expr::VSplat(x) => self.moves(x),
             Expr::Select(c, x, y) => self.moves(c) || self.moves(x) || self.moves(y),
             // A load or a real variable in an index: not a fixed position.

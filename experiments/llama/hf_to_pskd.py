@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
 """hf_to_pskd.py — a Hugging Face Llama checkpoint as the `.psk.d` parameter
-file of `examples/coverage/llama3.psk` (plan 0.17.0 step 7, presk D180).
+file of `examples/coverage/llama3.psk` (plan 0.17.0 step 7, presk D180), or
+Whisper's as `examples/coverage/whisper.psk`'s (`--map whisper`, plan 0.19.0
+step 5, D226), or Llama 3.1 8B's as `examples/coverage/llama31.psk`'s
+(`--map llama31`, its head of its own, plan 0.19.0 step 6, D227). Or a
+part of a model as its own module's (`--within PATH`, `--layer I`, plan
+0.19.0 step 7, D228): Whisper's encoder as `--model Encoder --within
+encoder`, one block of Llama 3.1 8B as `--model Block --within blocks
+--layer 0`.
 
     hf_to_pskd.py CHECKPOINT_DIR -o OUT.psk.d [--program examples/coverage/llama3.psk]
-        [--model Llama3] [--presk target/release/presk] [--const NAME=N]...
-        [--encoding bf16|f32|f64]
+        [--model Llama3] [--map llama|whisper|llama31] [--presk target/release/presk]
+        [--const NAME=N]... [--encoding bf16|f32|f64] [--within PATH] [--layer I]
 
 `safetensors` is read by hand, with the standard library and numpy: an
 8-byte little-endian length, a JSON header naming each tensor's dtype, shape
@@ -16,7 +23,12 @@ model's parameter tree:
 - each mapped to a Hugging Face tensor by its name;
 - a projection's `weight`, which a `Linear` stores as ℝ[out, in],
   transposed to presk's ℝ[in, out];
-- the layers stacked along a leading axis.
+- the layers stacked along a leading axis, or with `--layer I` the layer
+  `I` alone, for a module of one layer.
+
+With `--within PATH`, the model is a part of the map's: its leaf `p` is the
+map's `PATH.p`, so `--model Encoder --within encoder` reads Whisper's
+`encoder.k1` as the encoder's own `k1`.
 
 Nothing is permuted: the program's RoPE pairs dimension r of a head with
 r + HD/2, as Hugging Face's checkpoints have it (plan §10). The numbers are
@@ -38,7 +50,7 @@ import numpy as np
 
 # presk's path (in `presk dump --stage elab`'s listing) -> (the Hugging Face
 # name, with {i} the layer, and whether the tensor is transposed).
-MAP = {
+LLAMA = {
     "tok": ("model.embed_tokens.weight", False),
     "blocks.attn.wq": ("model.layers.{i}.self_attn.q_proj.weight", True),
     "blocks.attn.wk": ("model.layers.{i}.self_attn.k_proj.weight", True),
@@ -51,6 +63,51 @@ MAP = {
     "blocks.n2.γ": ("model.layers.{i}.post_attention_layernorm.weight", False),
     "norm.γ": ("model.norm.weight", False),
 }
+
+
+def _whisper():
+    """Whisper's names: a convolution's kernel `[out, in, k]` as it is, a
+    projection transposed, the 32 layers of each side stacked; the output
+    projection is the token table (tied), which the checkpoint does not
+    store apart."""
+    m = {
+        "encoder.k1": ("model.encoder.conv1.weight", False),
+        "encoder.b1": ("model.encoder.conv1.bias", False),
+        "encoder.k2": ("model.encoder.conv2.weight", False),
+        "encoder.b2": ("model.encoder.conv2.bias", False),
+        "encoder.pos": ("model.encoder.embed_positions.weight", False),
+        "encoder.ln.γ": ("model.encoder.layer_norm.weight", False),
+        "encoder.ln.β": ("model.encoder.layer_norm.bias", False),
+        "decoder.tok": ("model.decoder.embed_tokens.weight", False),
+        "decoder.pos": ("model.decoder.embed_positions.weight", False),
+        "decoder.ln.γ": ("model.decoder.layer_norm.weight", False),
+        "decoder.ln.β": ("model.decoder.layer_norm.bias", False),
+    }
+    attn = {"wq": ("q_proj.weight", True), "bq": ("q_proj.bias", False), "wk": ("k_proj.weight", True),
+            "wv": ("v_proj.weight", True), "bv": ("v_proj.bias", False), "wo": ("out_proj.weight", True),
+            "bo": ("out_proj.bias", False)}
+    mlp = {"w1": ("fc1.weight", True), "b1": ("fc1.bias", False), "w2": ("fc2.weight", True), "b2": ("fc2.bias", False)}
+    for side, parts in [("encoder", {"attn": "self_attn"}), ("decoder", {"attn": "self_attn", "cross": "encoder_attn"})]:
+        base = f"model.{side}.layers.{{i}}"
+        for ours, theirs in parts.items():
+            for leaf, (name, t) in attn.items():
+                m[f"{side}.blocks.{ours}.{leaf}"] = (f"{base}.{theirs}.{name}", t)
+        for leaf, (name, t) in mlp.items():
+            m[f"{side}.blocks.mlp.{leaf}"] = (f"{base}.{name}", t)
+        norms = ["self_attn_layer_norm", "final_layer_norm"] if side == "encoder" else \
+            ["self_attn_layer_norm", "encoder_attn_layer_norm", "final_layer_norm"]
+        for k, theirs in enumerate(norms, 1):
+            m[f"{side}.blocks.ln{k}.γ"] = (f"{base}.{theirs}.weight", False)
+            m[f"{side}.blocks.ln{k}.β"] = (f"{base}.{theirs}.bias", False)
+    return m
+
+
+# Llama 3.1 8B: Llama 3.2's names, and the head the checkpoint stores apart
+# (`tie_word_embeddings` false), transposed as a projection is.
+LLAMA31 = dict(LLAMA, head=("lm_head.weight", True))
+
+MAPS = {"llama": LLAMA, "whisper": _whisper(), "llama31": LLAMA31}
+MAP = LLAMA
 
 ENCODING = {"f64": 0, "f32": 1, "bf16": 2}
 
@@ -127,18 +184,23 @@ class Checkpoint:
         return arr.astype(np.float64)
 
 
-def leaf_array(ck, path, shape, encoding):
-    """The leaf `path` of presk's shape, from the checkpoint, in `encoding`."""
-    if path not in MAP:
-        raise SystemExit(f"no Hugging Face tensor for presk's `{path}`")
-    name, transpose = MAP[path]
+def leaf_array(ck, path, shape, encoding, within=None, layer=None):
+    """The leaf `path` of presk's shape, from the checkpoint, in `encoding`:
+    the map's `within.path` with `within`, and of a stacked tensor the layer
+    `layer` alone when given."""
+    key = f"{within}.{path}" if within else path
+    if key not in MAP:
+        raise SystemExit(f"no Hugging Face tensor for presk's `{key}`")
+    name, transpose = MAP[key]
     get = ck.bf16_bits if encoding == "bf16" else ck.values
 
     def one(i=None):
         t = get(name.format(i=i))
         return t.T if transpose else t
 
-    if "{i}" in name:
+    if "{i}" in name and layer is not None:
+        arr = one(layer)
+    elif "{i}" in name:
         arr = np.stack([one(i) for i in range(shape[0])])
     else:
         arr = one()
@@ -160,10 +222,15 @@ def main():
     ap.add_argument("-o", "--out", required=True)
     ap.add_argument("--program", default="examples/coverage/llama3.psk")
     ap.add_argument("--model", default="Llama3")
+    ap.add_argument("--map", choices=list(MAPS), default="llama", help="the checkpoint's names: Llama 3.2's, Whisper's or Llama 3.1's")
     ap.add_argument("--presk", default="target/release/presk")
     ap.add_argument("--const", action="append", default=[], help="NAME=N, as presk takes it")
     ap.add_argument("--encoding", choices=list(ENCODING), default="bf16")
+    ap.add_argument("--within", help="the model is the map's part PATH: its leaf p is the map's PATH.p")
+    ap.add_argument("--layer", type=int, help="of a stacked tensor, this layer alone (a module of one layer)")
     a = ap.parse_args()
+    global MAP
+    MAP = MAPS[a.map]
 
     leaves = presk_leaves(a.presk, a.program, a.model, a.const)
     ck = Checkpoint(a.checkpoint)
@@ -178,9 +245,21 @@ def main():
             f.write(struct.pack("<I", len(leaves)) + bytes([code] * len(leaves)))
         total = 0
         for path, shape in leaves:
-            arr = leaf_array(ck, path, shape, a.encoding)
+            arr = leaf_array(ck, path, shape, a.encoding, a.within, a.layer)
             f.write(arr.tobytes())
             total += arr.size
+    if a.map in ("whisper", "llama31") and not a.const and not a.within:
+        # Every tensor of the checkpoint is a leaf's: a name the map does not
+        # reach would be a part of the model the program leaves out. (With
+        # `--const`, a smaller program, say one block, reads a part, as a
+        # module of the model does with `--within`.)
+        used = set()
+        for path, shape in leaves:
+            name = MAP[path][0]
+            used.update(name.format(i=i) for i in range(shape[0])) if "{i}" in name else used.add(name)
+        left = sorted(set(ck.where) - used)
+        if left:
+            raise SystemExit(f"tensors of the checkpoint no leaf reads: {left[:5]}{' …' if len(left) > 5 else ''}")
     print(f"{a.out}: {len(leaves)} leaves, {total} parameters in {a.encoding}, from {a.checkpoint}", file=sys.stderr)
 
 

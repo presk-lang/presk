@@ -179,7 +179,7 @@ pub fn calls(k: &Kernel) -> BTreeSet<String> {
                 expr(a, suffix, out);
             }
             Expr::Load(_, ix) | Expr::LoadI(_, ix) | Expr::VLoad(_, ix) => ix.iter().for_each(|x| expr(x, suffix, out)),
-            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::VBin(_, a, b) => {
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) | Expr::VBin(_, a, b) => {
                 expr(a, suffix, out);
                 expr(b, suffix, out);
             }
@@ -480,7 +480,7 @@ impl<'k> Printer<'k> {
                     p.bufs_read.insert(*b);
                     ix.iter().for_each(|x| expr(p, x));
                 }
-                Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::VBin(_, a, b) => {
+                Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) | Expr::VBin(_, a, b) => {
                     expr(p, a);
                     expr(p, b);
                 }
@@ -774,7 +774,7 @@ impl<'k> Printer<'k> {
             }
             Expr::Select(c, a, b) => ternary(self.cond(c)?, self.real(a)?, self.real(b)?),
             Expr::ToF(a) => cast(self.real, self.int(a)?),
-            Expr::Cmp(..) => return Err(format!("kernel `{}`: a comparison used as a real", self.k.name)),
+            Expr::Cmp(..) | Expr::ICmp(..) => return Err(format!("kernel `{}`: a comparison used as a real", self.k.name)),
             Expr::Vv(_) | Expr::VLoad(..) | Expr::VSplat(_) | Expr::VBin(..) => return Err(format!("kernel `{}`: a vector in a scalar position", self.k.name)),
             // An integer where a real is expected is converted, as `gen_f`
             // converts it.
@@ -795,7 +795,7 @@ impl<'k> Printer<'k> {
             Expr::Bin(BinOp::IAdd, a, b) => binary("+", ADD, self.int(a)?, self.int(b)?),
             Expr::Bin(BinOp::IMul, a, b) => binary("*", MUL, self.int(a)?, self.int(b)?),
             Expr::Select(c, a, b) => ternary(self.cond(c)?, self.int(a)?, self.int(b)?),
-            Expr::Cmp(..) => return Err(format!("kernel `{}`: a comparison used as an integer", self.k.name)),
+            Expr::Cmp(..) | Expr::ICmp(..) => return Err(format!("kernel `{}`: a comparison used as an integer", self.k.name)),
             Expr::Vv(_) | Expr::VLoad(..) | Expr::VSplat(_) | Expr::VBin(..) => return Err(format!("kernel `{}`: a vector in a scalar position", self.k.name)),
             // `ToI` and a real where an integer is expected: rounded toward
             // zero and saturated, as `fcvt_to_sint_sat`.
@@ -821,6 +821,17 @@ impl<'k> Printer<'k> {
                     CmpOp::Eq => ("==", EQ),
                 };
                 binary(s, p, self.real(a)?, self.real(b)?)
+            }
+            // Two integers (D222): a window's guard.
+            Expr::ICmp(op, a, b) => {
+                let (s, p) = match op {
+                    CmpOp::Lt => ("<", REL),
+                    CmpOp::Le => ("<=", REL),
+                    CmpOp::Gt => (">", REL),
+                    CmpOp::Ge => (">=", REL),
+                    CmpOp::Eq => ("==", EQ),
+                };
+                binary(s, p, self.int(a)?, self.int(b)?)
             }
             other => binary("!=", EQ, self.int(other)?, ("0".into(), PRIMARY)),
         })
@@ -1044,7 +1055,7 @@ fn affine(e: &Expr) -> Option<(Vec<(String, i64)>, i64)> {
 fn reads(e: &Expr, b: usize) -> bool {
     match e {
         Expr::Load(x, ix) | Expr::LoadI(x, ix) | Expr::VLoad(x, ix) => *x == b || ix.iter().any(|i| reads(i, b)),
-        Expr::Bin(_, p, q) | Expr::Cmp(_, p, q) | Expr::VBin(_, p, q) => reads(p, b) || reads(q, b),
+        Expr::Bin(_, p, q) | Expr::Cmp(_, p, q) | Expr::ICmp(_, p, q) | Expr::VBin(_, p, q) => reads(p, b) || reads(q, b),
         Expr::Select(c, p, q) => reads(c, b) || reads(p, b) || reads(q, b),
         Expr::Un(_, a) | Expr::ToF(a) | Expr::ToI(a) | Expr::VSplat(a) => reads(a, b),
         Expr::F(_) | Expr::I(_) | Expr::Iv(_) | Expr::Sv(_) | Expr::Si(_) | Expr::Vv(_) => false,

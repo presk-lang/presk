@@ -221,7 +221,8 @@ pub fn bind_run(prog: &Program, elab: &ElabProgram, opts: &RunOptions) -> Result
     if !unbound.is_empty() {
         return err(format!("unbound dimension{} {}: give {}", if unbound.len() == 1 { "" } else { "s" }, unbound.join(", "), unbound.iter().map(|n| format!("`--dim {n}=N`")).collect::<Vec<_>>().join(" ")));
     }
-    // The file-level facts (`dim T <= 1024`) must hold for the values given.
+    // The file-level facts (`dim T <= 1024`, `static assert H >= 3`) must
+    // hold for the values given.
     {
         let by_name: BTreeMap<String, u64> = dims.iter().map(|(v, n)| (elab.dim_name(*v), *n)).collect();
         for c in &elab.facts.constraints {
@@ -229,12 +230,13 @@ pub fn bind_run(prog: &Program, elab: &ElabProgram, opts: &RunOptions) -> Result
                 c.vars().iter().filter_map(|v| by_name.get(&elab.dim_name(*v)).map(|n| (*v, presk_types::dim::rat(*n as i64)))).collect();
             if c.holds(&a) == Some(false) {
                 let name = |v: DimVar| elab.dim_name(v);
-                let text = match c {
-                    presk_types::presburger::Constraint::Eq(l, r) => format!("{} == {}", l.display(&name), r.display(&name)),
-                    presk_types::presburger::Constraint::Le(l, r) => format!("{} <= {}", l.display(&name), r.display(&name)),
-                    presk_types::presburger::Constraint::Divides(k, e) => format!("{} % {k} == 0", e.display(&name)),
-                };
-                return err(format!("`dim` bound violated: `{text}` is false for {}", presk_types::presburger::display_assignment(&a, c, &name)));
+                let at = presk_types::presburger::display_assignment(&a, c, &name);
+                // An assertion the checker took as a fact without proof
+                // (D222), by its text; a bound, by its constraint.
+                if let Some(s) = elab.assumed.iter().find(|s| s.fact == *c) {
+                    return err(format!("static assertion violated: `{}` is false for {at}", s.text));
+                }
+                return err(format!("`dim` bound violated: `{}` is false for {at}", c.display(&name)));
             }
         }
     }

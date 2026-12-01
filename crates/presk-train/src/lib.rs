@@ -51,6 +51,12 @@ pub struct TrainOptions {
     pub ckpt: Option<PathBuf>,
     /// Write checkpoints and `final.psk.d` at all (the conformance replay does not).
     pub checkpoints: bool,
+    /// Start from these weights instead of the initializer's (plan 0.19.0
+    /// step 3, D224): a checkpoint of the model's tree, states included.
+    pub weights: Option<PathBuf>,
+    /// Write the optimizer's state beside `final.psk.d`
+    /// ([`save_optimizer_state`]).
+    pub optimizer_state: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +97,8 @@ pub struct TrainOutput {
     pub final_path: Option<PathBuf>,
     pub checkpoints: Vec<PathBuf>,
     pub total: u64,
+    /// The optimizer's state after the last step.
+    pub state: Value,
 }
 
 #[derive(Clone, Debug)]
@@ -140,6 +148,10 @@ pub struct TrainingFns {
     pub opt_init: FuncId,
     pub opt_step: FuncId,
     pub opt_lr: FuncId,
+    /// The states the objective writes (plan 0.19.0 step 3, D224), leaves
+    /// of `θ`: its value is then `(loss, (w₁, …, wₖ))`, and the loop puts
+    /// each `wᵢ` in `θ` after the optimizer's step.
+    pub writes: Vec<presk_core::ir::StateLeaf>,
 }
 
 pub fn prepare_training(core: &mut Program, elab: &ElabProgram, typed: &TypedProgram) -> Result<TrainingFns> {
@@ -174,10 +186,14 @@ pub fn prepare_training_as(core: &mut Program, elab: &ElabProgram, typed: &Typed
     let init = core.find(&format!("{model}.init")).ok_or_else(|| TrainError { code: "E7001", message: "no initializer".into(), span: None })?;
     let opt = &run.optimizer;
     let (Some(opt_init), Some(opt_step), Some(opt_lr)) = (core.find(&format!("{opt}.init")), core.find(&format!("{opt}.step")), core.find(&format!("{opt}.lr"))) else {
-        return err("E7001", format!("optimizer `{opt}` has no lowered functions (only `adamw` is implemented)"));
+        return err("E7001", format!("optimizer `{opt}` has no lowered functions (the optimizers are `adamw` and `sgd`)"));
     };
+    let writes = core.writes.get(&core.func(objective).name).cloned().unwrap_or_default();
+    if let Some(w) = writes.iter().find(|w| w.param != 0) {
+        return err("E7001", format!("the objective updates the state `{}` of its parameter {}, which is not the model's tree", w.dotted(), w.param + 1));
+    }
     Ok(TrainingFns {
-        key: matches!(core.func(objective).params.get(1).map(|p| &p.ty), Some(Ty::Key)), model, objective, vjp, value_vjp, again, init, opt_init, opt_step, opt_lr })
+        key: matches!(core.func(objective).params.get(1).map(|p| &p.ty), Some(Ty::Key)), model, objective, vjp, value_vjp, again, init, opt_init, opt_step, opt_lr, writes })
 }
 
 /// The plan the training loop runs under, from the one given for the
@@ -311,8 +327,13 @@ pub fn train(backend: &mut dyn Backend, core: &Program, elab: &ElabProgram, type
     }
     let epochs = opts.epochs.or(run.epochs).unwrap_or(1);
     let total = opts.steps.unwrap_or(epochs * per_epoch).max(1);
-    // Dimensions, by name, for every function called.
-    let names: BTreeMap<String, u64> = run.dims.iter().map(|(v, n)| (elab.dim_name(*v), *n)).collect();
+    // Dimensions, by name, for every function called: the run's, or those
+    // `--data FILE` binds (D224).
+    let run_dims = match &opts.data {
+        Some(p) => presk_types::check::training::bind_data(elab, run, p).map_err(|m| TrainError { code: "E9005", message: format!("{}: {m}", p.display()), span: None })?,
+        None => run.dims.clone(),
+    };
+    let names: BTreeMap<String, u64> = run_dims.iter().map(|(v, n)| (elab.dim_name(*v), *n)).collect();
     let dims_of = |f: FuncId| -> Result<Dims> {
         let mut d = Dims::new();
         for v in &core.func(f).dims {
@@ -344,6 +365,11 @@ pub fn train(backend: &mut dyn Backend, core: &Program, elab: &ElabProgram, type
     // A training run trains: `dropout` drops here and nowhere else.
     backend.set_training(true);
     let mut theta = backend.call(&init, vec![Value::Key(run_key.clone())])?;
+    if let Some(w) = &opts.weights {
+        // Read against the initializer's tree, so that a checkpoint of
+        // other dimensions is refused (D48).
+        theta = load_params(w, &theta).map_err(|e| TrainError { code: e.code, message: format!("{}: {}", w.display(), e.message), span: None })?;
+    }
     let theta0 = theta.clone();
     let mut batches: Vec<Vec<usize>> = Vec::new();
     let mut state = backend.call(&opt_init, vec![theta.clone()])?;
@@ -368,10 +394,12 @@ pub fn train(backend: &mut dyn Backend, core: &Program, elab: &ElabProgram, type
             vjp_args.push(batch);
             vjp_args.push(one.clone());
             let t0 = std::time::Instant::now();
-            let (loss, g) = value_and_gradient(backend, &value_vjp, vjp_args)?;
+            let (value, g) = value_and_gradient(backend, &value_vjp, vjp_args)?;
+            let (loss, written) = split_states(value, &fns.writes)?;
             let grad_norm = g.sum_squares_f64().sqrt();
             let lr = backend.call(&opt_lr, vec![Value::Nat(t), Value::Nat(total)])?;
             (theta, state) = update(backend, &opt_step, theta, state, g, t, total)?;
+            theta = put_states(theta, &fns.writes, written)?;
             let log = StepLog { step: t, epoch, loss: loss.scalar_f64(), lr: lr.scalar_f64(), grad_norm, ms: t0.elapsed().as_secs_f64() * 1e3 };
             on_step(&log);
             logs.push(log);
@@ -395,7 +423,69 @@ pub fn train(backend: &mut dyn Backend, core: &Program, elab: &ElabProgram, type
         }
         None => None,
     };
-    Ok(TrainOutput { model: fns.model.clone(), logs, theta0, batches, theta, final_path, checkpoints, total })
+    if let (Some(path), true) = (&final_path, opts.optimizer_state) {
+        save_optimizer_state(path, &fns.model, &state)?;
+    }
+    Ok(TrainOutput { model: fns.model.clone(), logs, theta0, batches, theta, final_path, checkpoints, total, state })
+}
+
+/// The objective's value, split into the loss and the states it writes
+/// (D224): `(loss, (w₁, …, wₖ))` when it writes `k > 0` of them.
+pub fn split_states(value: Value, writes: &[presk_core::ir::StateLeaf]) -> Result<(Value, Vec<Value>)> {
+    if writes.is_empty() {
+        return Ok((value, vec![]));
+    }
+    match value {
+        Value::Tuple(mut parts) if parts.len() == 2 => match parts.pop().unwrap() {
+            Value::Tuple(ws) if ws.len() == writes.len() => Ok((parts.pop().unwrap(), ws)),
+            other => err("E7001", format!("the objective's states are a {}", other.kind())),
+        },
+        other => err("E7001", format!("the objective returned a {} where its loss and its states were expected", other.kind())),
+    }
+}
+
+/// `θ` with each state leaf `writes[i]` replaced by `values[i]` (D224).
+pub fn put_states(mut theta: Value, writes: &[presk_core::ir::StateLeaf], values: Vec<Value>) -> Result<Value> {
+    fn set(v: &mut Value, path: &[String], x: Value) -> Result<()> {
+        let Value::Record(fields) = v else { return err("E7001", "a state's path leaves the parameter tree") };
+        let Some((_, sub)) = fields.iter_mut().find(|(n, _)| *n == path[0]) else {
+            return err("E7001", format!("no field `{}` in the parameter tree", path[0]));
+        };
+        if path.len() == 1 {
+            *sub = x;
+            Ok(())
+        } else {
+            set(sub, &path[1..], x)
+        }
+    }
+    for (w, x) in writes.iter().zip(values) {
+        set(&mut theta, &w.path, x)?;
+    }
+    Ok(theta)
+}
+
+/// The optimizer's state beside `final.psk.d` (D224, `presk train
+/// --optimizer-state`): `final.opt.psk.d` when it is one tree (`sgd`'s
+/// buffers), `final.opt.<i>.psk.d` for each tree of a tuple (`adamw`'s two
+/// moments).
+pub fn save_optimizer_state(final_path: &std::path::Path, model: &str, state: &Value) -> Result<Vec<PathBuf>> {
+    let dir = final_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let mut out = Vec::new();
+    match state {
+        Value::Tuple(parts) => {
+            for (i, p) in parts.iter().enumerate() {
+                let path = dir.join(format!("final.opt.{i}.psk.d"));
+                save_params(&path, model, p)?;
+                out.push(path);
+            }
+        }
+        other => {
+            let path = dir.join("final.opt.psk.d");
+            save_params(&path, model, other)?;
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 /// `objective.vjp(θ, [key,] batch, 1).θ`: the gradient, the first of the
@@ -509,6 +599,19 @@ fn args_on_data_as(core: &Program, elab: &ElabProgram, opts: &presk_interp::RunO
     inputs.last_mut().unwrap().1 = batch.to_interp(opts.bits);
     *args.last_mut().unwrap() = batch;
     Ok(((func, fdims, inputs, args), described))
+}
+
+/// `dims` without the dimension that lengths the `batch` axis of `entry`'s
+/// data argument, so that reading another slice of a data file binds it to
+/// that slice's length: one sample's count of elements (D157) and
+/// `--narrow heldout`'s samples, under an envelope calibrated with `--dim
+/// B=N` beside `--samples N` (D228).
+pub fn without_batch_dim(core: &Program, elab: &ElabProgram, entry: &str, dims: &[(String, u64)]) -> Vec<(String, u64)> {
+    let batch = presk_interp::run::resolve_entry(core, elab, entry)
+        .ok()
+        .and_then(|(f, _, _)| core.func(f).params.last().map(|p| p.ty.clone()))
+        .and_then(|ty| batch_dim(&ty, elab));
+    dims.iter().filter(|(n, _)| Some(n) != batch.as_ref()).cloned().collect()
 }
 
 /// The name of the dimension that lengths the `batch` axis of `ty`, when it is

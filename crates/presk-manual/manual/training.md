@@ -6,7 +6,8 @@ interpreter (0.2.0, step 5) or, with `--backend native`, on compiled kernels
 interpreter: the objective and its gradient are PSK-Core functions (the
 gradient by reverse-mode differentiation, see the `language` chapter), the
 optimizer is the PSK-Core `adamw.init`, `adamw.lr` and `adamw.step` lowered
-from the `optimizer` block, the data pipeline is the one of the `data`
+from the `optimizer` block (or `sgd.init`, `sgd.lr` and `sgd.step` since
+0.19.0, below), the data pipeline is the one of the `data`
 chapter; `presk train` sequences them.
 
 ## The loop
@@ -16,11 +17,23 @@ chapter; `presk train` sequences them.
 for epoch in 1..=epochs:
   for batch in pipeline(epoch):                 -- shuffle re-keyed per epoch, batch(B), take
     t += 1
-    (ℓ, g, …) = objective.value_vjp(θ, batch, 1) -- the value, the cotangent of θ
+    ((ℓ, σ), g, …) = objective.value_vjp(θ, batch, 1) -- the value, the states written, the cotangent of θ
     (θ, s) = adamw.step(θ, s, g, t, total)      -- lr(t, total) inside
+    θ = θ with σ                                 -- the states the step wrote (0.19.0)
     log ℓ, lr, ‖g‖;  checkpoint θ every N steps to ckpt/step-<t>.psk.d
 write ckpt/final.psk.d
 ```
+
+- **A module's states** (0.19.0 step 3, D224; `language` chapter,
+  `state`). When the objective's model has states that a `batch_norm`
+  updates, the objective lowered for a training run returns its loss and
+  the states' new values `σ`, `(ℓ, (w₁, …, wₖ))`, each a leaf of `θ`; its
+  gradient is the loss's alone, every state's leaf of it 0. The optimizer
+  leaves a state as it is, weight decay included, and the loop then puts
+  `σ` in `θ`: BatchNorm's running statistics updated by the forward pass,
+  PyTorch's order of the two updates. Checkpoints hold the states under
+  their leaves' paths, beside the parameters. Without states the loop is
+  as before, and its outputs the same bits.
 
 - **One call a step** (0.10.0 step 3). `objective.value_vjp` returns the
   objective's value, then the cotangent of every argument, as
@@ -57,7 +70,14 @@ write ckpt/final.psk.d
   Same seed, same data, same `--bits`: same weights on every machine.
 - The dimensions of every function called (`B`, `T`, the file's `dim`s) are
   those the checker bound from the pipeline and the data file (`presk check
-  --summary`, `dims`); a dimension the run does not fix is an error.
+  --summary`, `dims`); a dimension the run does not fix is an error. With
+  `--data FILE` (since 0.19.0 step 3, the user's addition, D224) they are
+  bound from `FILE` instead: `batch(B = n)` binds the batch axis, and
+  `FILE`'s samples, matched against the objective's sample type, bind the
+  others, so a run trains on a file of other dimensions than its own, or
+  that its `stream`, relative to the program, cannot name (until then
+  `--data` stood only for a file of the same dimensions, `E9005`
+  otherwise, and the run's own file had to exist).
 - The loop runs over the runtime seam (`presk_rt::Backend`, 0.3.0 step 1):
   the interpreter is the executor behind `--backend interp`, and its exact
   values cross the seam untouched, so the results are those of 0.2.0 digit
@@ -72,6 +92,7 @@ write ckpt/final.psk.d
 ```text
 presk train FILE.psk [--const NAME=N]… [--data FILE.psk.d] [--steps N] [--epochs N]
                      [--seed S] [--bits B] [--log-every N] [--ckpt DIR] [--json]
+                     [--weights FILE.psk.d] [--optimizer-state]
                      [--backend interp|kernel|native] [--realize f64|f32|bf16|@R.json]
                      [--threads N] [--opt [--profile FILE.json]]
 ```
@@ -85,6 +106,8 @@ presk train FILE.psk [--const NAME=N]… [--data FILE.psk.d] [--steps N] [--epoc
 | `--seed S`, `--bits B` | as for `presk run` (defaults 0 and 256) |
 | `--log-every N` | one line per `N` steps on standard error (default 1; 0 prints the last step only) |
 | `--ckpt DIR` | override the checkpoint directory |
+| `--weights FILE` | start from these weights, a checkpoint of the model's tree, states included, read against the initializer's tree (other dimensions refused, D48), instead of the initializer's draw (0.19.0 step 3) |
+| `--optimizer-state` | also write the optimizer's state beside `final.psk.d`: `final.opt.psk.d` for one tree (`sgd`'s buffers), `final.opt.0.psk.d` and `final.opt.1.psk.d` for `adamw`'s two moments (0.19.0 step 3) |
 | `--json` | on standard output: `{model, steps, total, log: [{step, epoch, loss, lr, grad_norm}], final, checkpoints}` |
 | `--backend B` | the executor: `interp` (the default, at `--bits`), `kernel` (PSK-Kernel interpreted) or `native` (compiled by Cranelift) |
 | `--realize R` | the machine types on `kernel` and `native`: `f64` (the default), `f32`, `bf16`, or `@R.json`, a realization file — per site, per function (`presk solve --step`, below) or both; a realization that quantises weights is refused, since gradients and optimizer state are never quantised (D44), and since 0.12.0 one that types parameters (`params`, D120): the master weights the step updates stay in the default type (`experiments/curve.sh` trains under a solved realization less its `params`) |
@@ -93,6 +116,32 @@ presk train FILE.psk [--const NAME=N]… [--data FILE.psk.d] [--steps N] [--epoc
 
 Exit codes: 0; 1 a diagnostic (compile time, or `E7001`/`E9xxx` at run
 time); 2 no `training run` in the file or an unreadable data file.
+
+## SGD with momentum
+
+`optimizer sgd { lr, momentum, weight_decay, nesterov, grad_clip, schedule
+}` (0.19.0 step 3, plan 0.19.0 §3.4, question 91) is `torch.optim.SGD`
+without dampening, after the clipping of `clip_grad_norm_` for
+`grad_clip`, its learning rate on `adamw`'s schedules:
+
+```text
+sgd.init(θ : P) -> P                                     -- the buffers at zero
+sgd.lr(t : nat, total : nat) -> ℝ[]                      -- the schedule
+sgd.step(θ : P, b : P, g : P, t : nat, total : nat) -> (P, P)
+  d = ĝ + λ θ            b' = μ b + d            θ' = θ − lr(t, total) · b'
+                                     (nesterov:  θ' = θ − lr(t, total) · (d + μ b'))
+```
+
+PyTorch's first step, `b = d`, is `μ·0 + d`. Defaults: `momentum = 0`,
+`weight_decay = 0`, `nesterov = false`; `0 ≤ momentum < 1`, a weight decay
+not negative, and `nesterov = true` with a momentum (`E2010`). A state of
+the model keeps its value and its buffer stays 0. `presk run --entry
+sgd.step` evaluates the step, and the PyTorch export compares it with
+`torch.optim.SGD` (`--conformance-entry sgd.step`), and replays `K` steps
+with it and the running statistics (`train:K`). ResNet-20 on CIFAR-10,
+`examples/coverage/resnet20.psk`, trains so: its step from PyTorch's
+initialization gives PyTorch's in `float64` (CB3 (a),
+`experiments/vision/resnet20_step.py`).
 
 ## Two runs
 
@@ -265,8 +314,10 @@ numbers.
 
 ## Not in this version
 
-Resuming from a checkpoint, the `parallel` clause, the `precision` clause
+Resuming a run, its optimizer's state with it (`--weights` starts a run
+from a checkpoint's parameters and states, the optimizer's state from its
+initialization), the `parallel` clause, the `precision` clause
 read by `presk train` itself (it is discharged by `presk solve --step`, and
 the realization is passed with `--realize`; both clauses are reproduced as
-comments in the export), optimizers other than `adamw`, `.psk.d` checkpoints
+comments in the export), optimizers other than `adamw` and `sgd`, `.psk.d` checkpoints
 from `train.py` (it writes `.pt`), a training loop in code generation.

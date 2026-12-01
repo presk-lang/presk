@@ -1,0 +1,14 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/train_sgd_nesterov.psk
+---
+[E2010] Error: `nesterov = true` needs a `momentum`
+    ,-[ examples/tests/diag/train_sgd_nesterov.psk:12:21 ]
+    |
+ 12 |   nesterov : bool = true
+    |                     ^^|^  
+    |                       `--- Nesterov's step reads the momentum buffer
+    | 
+    | Help: give the block `momentum : f64 = 0.9`, or leave `nesterov` out
+----'

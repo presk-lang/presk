@@ -1,0 +1,12 @@
+-- E7001: a static assertion violated at the dimensions given (plan 0.19.0
+-- step 1, D222). The window's length, ⌊(T + 2 − 2 − 1)/2⌋ + 1, depends on
+-- `T`; the window has a position when `T ≥ 1`, which the file asserts, so
+-- the checker takes it as a fact and the run refuses `T = 0`.
+--   presk run examples/tests/diag/run_window.psk --entry energy --dim B=2 --dim T=0
+dim B
+dim T
+static assert T >= 1
+
+fn energy(x : ℝ[batch: B, t: T]) -> ℝ[batch: B] =
+  let p = window(axis t, k: 3, stride = 2, pad = (1, 1), x)
+  sum(axis k, sum(axis t, p * p))

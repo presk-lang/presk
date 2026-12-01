@@ -1,0 +1,6 @@
+-- batch.psk — an entry over a batch axis, calibrated on a data file with the
+-- batch's dimension given by `--dim B=4` beside `--samples 4`: one sample's
+-- count of elements and `--narrow heldout`'s samples bind it to their own
+-- slice (D228; crates/presk-cli/tests/calibrate_batch.rs).
+fn f{B : dim}(x : ℝ[batch: B, m: 3]) -> ℝ[batch: B, m: 3] =
+  x * x + x

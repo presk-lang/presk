@@ -34,7 +34,7 @@ pub fn prim_weight(op: &PrimOp) -> f64 {
         Pow(_) => POWER,
         Exp | Log | Tanh | Sqrt | Gelu | Sigmoid | Sin | Cos | GeluDeriv => TRANSCENDENTAL,
         Dot | Matmul | Ein { .. } | DotVjpL | DotVjpR => CONTRACTION,
-        DropoutMask | SumAll | MeanAll | Sum { .. } | Mean { .. } | Softmax { .. } | CrossEntropy | CrossEntropyVjp | Argmax | Sample | Embed | OneHot | EmbedVjp | SumTo | BroadcastLike | MeanVjp { .. } | SumSquares | ZerosLike | Zeros { .. } | Ones { .. } | Normal { .. } | XavierUniform { .. } | Positions { .. } | CausalMask { .. } | ScatterIndex { .. } | SliceVjp { .. } | Concat { .. } | ScatterParams { .. } => REDUCTION,
+        DropoutMask | SumAll | MeanAll | Sum { .. } | Mean { .. } | Softmax { .. } | CrossEntropy | CrossEntropyVjp | Argmax | Sample | Embed | OneHot | EmbedVjp | SumTo | BroadcastLike | MeanVjp { .. } | SumSquares | ZerosLike | Zeros { .. } | Ones { .. } | Normal { .. } | XavierUniform { .. } | Positions { .. } | CausalMask { .. } | ScatterIndex { .. } | SliceVjp { .. } | Concat { .. } | Window(_) | WindowVjp(_) | MaxAxis { .. } | MinAxis { .. } | MaxIndicator { .. } | MinIndicator { .. } | Repeat { .. } | ScatterParams { .. } => REDUCTION,
         MergeAxes { .. } | SplitAxes { .. } | ReshapeLike | IndexConst { .. } | Slice { .. } | SplitHeads { .. } | MergeHeads { .. } | SplitKey { .. } | SliceParams { .. } | StackParams { .. } | SetField { .. } | SetElem { .. } | SetSlice => STRUCTURAL,
     }
 }

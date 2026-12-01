@@ -798,6 +798,60 @@ impl Reader {
     pub fn read_all(&mut self) -> Result<Vec<Value>> {
         (0..self.len()).map(|i| self.get(i)).collect()
     }
+
+    /// The leaves of the `i`-th sample of a parameter tree, in storage
+    /// order: a leaf of `f32` or `bf16` for which `keep(leaf, encoding)`
+    /// holds in its own encoding, every other one widened to `f64`, as
+    /// [`Reader::get`] reads it. The leaves are read one after the other,
+    /// a few megabytes at a time, so that no buffer of the sample's size is
+    /// held beside them (plan 0.19.0 step 6, D227: Llama 3.1 8B's 8·10⁹
+    /// parameters are 16 GB in `bf16` and 64 GB in `f64`).
+    pub fn params_leaves(&mut self, i: usize, keep: impl Fn(usize, Enc) -> bool) -> Result<Vec<Reals>> {
+        const CHUNK: usize = 1 << 22; // elements a read
+        let layout = self.layout()?.clone();
+        if i >= self.len() {
+            return err("E9003", format!("sample {i} requested, {} in the file", self.len()));
+        }
+        let size = layout.sample_bytes_enc(&self.header.encodings);
+        self.file.seek(SeekFrom::Start(self.data_start + (i * size) as u64)).map_err(io)?;
+        let mut out = Vec::new();
+        for (k, leaf) in layout.leaves().into_iter().enumerate() {
+            let Leaf::Real { .. } = leaf else {
+                return err("E9005", format!("leaf {k} holds indices: a parameter tree holds reals"));
+            };
+            let e = self.header.encoding(k);
+            let (n, w) = (leaf.numel(), e.width());
+            let mut reals = match (e, keep(k, e)) {
+                (Enc::F32, true) => Reals::F32(Vec::with_capacity(n)),
+                (Enc::Bf16, true) => Reals::Bf16(Vec::with_capacity(n)),
+                _ => Reals::F64(Vec::with_capacity(n)),
+            };
+            let mut buf = vec![0u8; CHUNK.min(n) * w];
+            let mut left = n;
+            while left > 0 {
+                let m = CHUNK.min(left);
+                let b = &mut buf[..m * w];
+                self.file.read_exact(b).map_err(|_| DataError { code: "E9003", message: format!("truncated at sample {i}, leaf {k}") })?;
+                match &mut reals {
+                    Reals::F32(v) => v.extend(b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap()))),
+                    Reals::Bf16(v) => v.extend(b.chunks_exact(2).map(|c| u16::from_le_bytes(c.try_into().unwrap()))),
+                    Reals::F64(v) => v.extend(b.chunks_exact(w).map(|c| e.decode(c))),
+                }
+                left -= m;
+            }
+            out.push(reals);
+        }
+        Ok(out)
+    }
+}
+
+/// A real leaf as [`Reader::params_leaves`] reads it: widened to `f64`, or
+/// in its file's `f32` or `bf16` (the upper sixteen bits of an `f32`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reals {
+    F64(Vec<f64>),
+    F32(Vec<f32>),
+    Bf16(Vec<u16>),
 }
 
 /// A version 2 or 3 header has one encoding per leaf of the type, and none

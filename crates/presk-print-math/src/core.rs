@@ -143,6 +143,19 @@ pub fn dim(e: &DimExpr, elab: &ElabProgram) -> M {
             (Some(x), true) => M::bin(B::Sub, x, term),
         });
     }
+    // A floor `⌊n / k⌋` (D222), with its coefficient.
+    for (fl, c) in &e.floors {
+        let neg = *c < rat(0);
+        let a = if neg { -c.clone() } else { c.clone() };
+        let n = M::Fun(F::Floor, Box::new(M::bin(B::Div, dim(&fl.num, elab), M::num(fl.den.to_string()))));
+        let term = if a == rat(1) { n } else if a.is_integer() { M::bin(B::DimMul, M::num(a.numer().to_string()), n) } else { M::bin(B::Div, M::bin(B::DimMul, M::num(a.numer().to_string()), n), M::num(a.denom().to_string())) };
+        acc = Some(match (acc, neg) {
+            (None, false) => term,
+            (None, true) => M::Neg(Box::new(term)),
+            (Some(x), false) => M::bin(B::Add, x, term),
+            (Some(x), true) => M::bin(B::Sub, x, term),
+        });
+    }
     let k = &e.constant;
     if *k != rat(0) {
         let neg = *k < rat(0);
@@ -383,6 +396,12 @@ impl Ctx<'_> {
             IndexConst { axis, index } => with("index", vec![M::AxisLen(axis.clone(), Box::new(M::num(index.to_string())))]),
             Slice { axis, lo, hi } => with("slice", vec![M::AxisLen(axis.clone(), Box::new(M::Cat(vec![dim(lo, self.elab), M::code(".."), dim(hi, self.elab)])))]),
             Concat { axis } => with("concat", vec![M::code(axis)]),
+            Window(w) => M::op("window", window_attrs(w, &|d| dim(d, self.elab)), a.clone()),
+            MaxAxis { axis } => with("max axis", vec![M::code(axis)]),
+            MinAxis { axis } => with("min axis", vec![M::code(axis)]),
+            MaxIndicator { axis } => with("max_indicator axis", vec![M::code(axis)]),
+            MinIndicator { axis } => with("min_indicator axis", vec![M::code(axis)]),
+            Repeat { axis, n } => with("repeat", vec![M::code(axis), M::num(n.to_string())]),
             MergeAxes { a: p, b: q } => with("merge", vec![M::code(p), M::code(q)]),
             SplitAxes { a: p, n1, l1, n2, l2 } => M::op("split", vec![vec![M::code(p)], vec![M::code("into")], vec![M::AxisLen(n1.clone(), Box::new(dim(l1, self.elab))), M::AxisLen(n2.clone(), Box::new(dim(l2, self.elab)))]], a.clone()),
             ReshapeLike => named("reshape_like"),
@@ -416,9 +435,30 @@ impl Ctx<'_> {
             ScatterIndex { axis, index } => with("scatter_index", vec![M::AxisLen(axis.clone(), Box::new(M::num(index.to_string())))]),
             SliceVjp { axis, lo, hi } => with("slice_vjp", vec![M::AxisLen(axis.clone(), Box::new(M::Cat(vec![dim(lo, self.elab), M::code(".."), dim(hi, self.elab)])))]),
             ScatterParams { index } => with("scatter_params", vec![M::num(index.to_string())]),
+            WindowVjp(w) => M::op("window_vjp", window_attrs(w, &|d| dim(d, self.elab)), a.clone()),
             SetSlice => named("set_slice"),
         }
     }
+}
+
+/// A window's attributes as chapter 3 writes them (D222): `a, o: K`, then
+/// the stride, the dilation and the padding that are not their defaults,
+/// `stride 2 pad (1, 1)`.
+pub fn window_attrs(w: &presk_core::ir::Window, dim: &dyn Fn(&DimExpr) -> M) -> Vec<Vec<M>> {
+    let mut g = vec![vec![M::code(&w.axis), M::AxisLen(w.off.clone(), Box::new(dim(&w.k)))]];
+    if w.stride != 1 {
+        g.push(vec![M::code("stride")]);
+        g.push(vec![M::num(w.stride.to_string())]);
+    }
+    if w.dilation != 1 {
+        g.push(vec![M::code("dilation")]);
+        g.push(vec![M::num(w.dilation.to_string())]);
+    }
+    if !w.pad.0.is_zero() || !w.pad.1.is_zero() {
+        g.push(vec![M::code("pad")]);
+        g.push(vec![M::Tuple(vec![dim(&w.pad.0), dim(&w.pad.1)])]);
+    }
+    g
 }
 
 /// The equation of one binding, for the page: a fold's recurrence as its
@@ -467,6 +507,12 @@ pub fn adjoint_rule(rule: &str) -> Option<M> {
             ])
         }
         "slice" => inc(x("x"), M::op("slice_vjp", vec![vec![M::AxisLen("a".into(), Box::new(M::Cat(vec![x("lo"), M::code(".."), x("hi")])))]], vec![x("x"), c()])),
+        "window" => inc(x("x"), M::op("window_vjp", vec![vec![x("a"), M::AxisLen("o".into(), Box::new(x("K")))], vec![x("s"), x("d"), M::Tuple(vec![x("p_0"), x("p_1")])]], vec![x("x"), c()])),
+        // D223: the cotangent at the position of the max (the last of equal
+        // maxima); `repeat`'s summed over its copies.
+        "max_axis" => inc(x("x"), op("mul", vec![op("broadcast_like", vec![c(), x("x")]), M::op("max_indicator axis", vec![vec![x("a")]], vec![x("x")])])),
+        "min_axis" => inc(x("x"), op("mul", vec![op("broadcast_like", vec![c(), x("x")]), M::op("min_indicator axis", vec![vec![x("a")]], vec![x("x")])])),
+        "repeat" => inc(x("x"), M::op("sum axis", vec![vec![x("r")]], vec![M::op("split", vec![vec![x("a")], vec![M::code("into")], vec![M::AxisLen("a".into(), Box::new(x("N"))), M::AxisLen("r".into(), Box::new(x("n")))]], vec![c()])])),
         "concat" => M::Seq(vec![
             inc(x("x_1"), M::op("slice", vec![vec![M::AxisLen("a".into(), Box::new(M::Cat(vec![M::num("0"), M::code(".."), x("M")])))]], vec![c()])),
             inc(x("x_2"), M::op("slice", vec![vec![M::AxisLen("a".into(), Box::new(M::Cat(vec![x("M"), M::code(".."), M::bin(B::Add, x("M"), x("N"))])))]], vec![c()])),

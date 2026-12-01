@@ -600,13 +600,18 @@ pub fn step(steps: &[crate::memory::StepMemory]) -> Vec<String> {
     let names: Vec<&str> = first.calls.iter().map(|c| c.entry.as_str()).collect();
     let mut out = vec![format!("presk memory --step: the training run's step at {dims} in {}, as presk train makes it: `{}`", c0.realize, names.join("`, then `"))];
     let remat = |s: &crate::memory::StepMemory| if s.remat == presk_core::ad::Remat::Store { "store" } else { "recompute" };
-    let mut rows: Vec<(String, Vec<String>)> = vec![
-        ("parameters".into(), steps.iter().map(|s| s.params.to_string()).collect()),
-        ("moments, AdamW's m and v".into(), steps.iter().map(|s| s.moments.to_string()).collect()),
+    let mut rows: Vec<(String, Vec<String>)> = vec![("parameters".into(), steps.iter().map(|s| s.params.to_string()).collect())];
+    // The model's states, within the parameters (D224).
+    if first.states > 0 {
+        rows.push(("  of which the states".into(), steps.iter().map(|s| s.states.to_string()).collect()));
+    }
+    let what = if first.optimizer == "sgd" { "momentum buffers, SGD's b" } else { "moments, AdamW's m and v" };
+    rows.extend([
+        (what.into(), steps.iter().map(|s| s.moments.to_string()).collect()),
         ("the gradient".into(), steps.iter().map(|s| s.gradients.to_string()).collect()),
         ("the batch, the key and the seed".into(), steps.iter().map(|s| s.others.to_string()).collect()),
         ("kept for the backward".into(), steps.iter().map(|s| s.kept.to_string()).collect()),
-    ];
+    ]);
     for (i, n) in names.iter().enumerate() {
         rows.push((format!("`{n}`: its peak"), steps.iter().map(|s| s.calls[i].lifetimes.peak.to_string()).collect()));
         rows.push((format!("`{n}`: with what the loop holds"), steps.iter().map(|s| s.phases[i].to_string()).collect()));

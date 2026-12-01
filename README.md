@@ -107,9 +107,16 @@ describes them all.
 
 ## Where it stands
 
-This is version 0.18.2. The compiler runs on CPUs, with a native backend
+This is version 0.19.0. The compiler runs on CPUs, with a native backend
 that has its own code generator and a second one through `clang`; work on
-GPUs has not started. Beside `f64`, `f32` and `bf16`, binary16 (`f16`) and
+GPUs has not started. The language has convolutions (a window over an
+axis), max pools, upsampling, a module's state for BatchNorm's running
+statistics and SGD with momentum: ResNet-50, YOLO11-L, Whisper Large v3,
+BERT-large on SQuAD and Llama 3.1 8B Instruct are programs in
+`examples/coverage/`, read from their published weights, which give their
+reference implementations' outputs in `f64`; their convolutions are not
+tiled yet: ResNet-50's forward pass takes 8 times PyTorch's time in the
+exported C and 16 times natively. Beside `f64`, `f32` and `bf16`, binary16 (`f16`) and
 `e8m15` (`f32`'s exponent with 16 significant bits) are stored in their
 format and computed in `f32` by both native backends and the exported C,
 with the kernel interpreter's bits, and a value that overflows either
@@ -129,8 +136,8 @@ chapter what is implemented.
   package `presk`, in `crates/presk-cli`.
 - `examples/`: every Presk program: the language's reference programs
   (`examples/spec/`), the tutorial's (`examples/tutorial/`), models from an
-  NLP course, and transcriptions of MLPerf's architectures, BERT-large and
-  Llama among them. `examples/README.md` indexes them.
+  NLP course, and MLPerf's models with their published weights' readers,
+  ResNet-50, YOLO11-L, Whisper, BERT-large and Llama among them. `examples/README.md` indexes them.
 - `experiments/`: the scripts behind the measurements that the manual and
   `CHANGELOG.md` report.
 

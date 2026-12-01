@@ -47,9 +47,33 @@ pub struct TrainConformance {
     pub key: bool,
     pub rtol: f64,
     pub atol: f64,
+    /// `optimizer sgd` (D224).
+    pub sgd: Option<crate::train::SgdSpec>,
+    /// The model has states, compared too (D224).
+    pub states: bool,
+    /// The objective takes the `training` switch.
+    pub training: bool,
 }
 
 fn train_test(t: &TrainConformance, theta: &str) -> String {
+    let text = train_test_adamw(t, theta);
+    let text = if t.states {
+        text.replace("    theta = dict(model.named_parameters())\n", &format!("    {}\n", crate::train::THETA_STATES)).replace(
+            "    for name, p in model.named_parameters():\n        assert torch.allclose(",
+            "    for name, p in model.named_buffers():\n        assert torch.allclose(p, exp[name], rtol=RTOL_TRAIN, atol=ATOL_TRAIN), f\"state after {total} steps, {name}\"\n    for name, p in model.named_parameters():\n        assert torch.allclose(",
+        )
+    } else {
+        text
+    };
+    match &t.sgd {
+        Some(_) => text
+            .replace("    from train import BETAS, DATA, EPS, GRAD_CLIP, LR, WEIGHT_DECAY, schedule", "    from train import DATA, GRAD_CLIP, LR, MOMENTUM, NESTEROV, WEIGHT_DECAY, schedule")
+            .replace("opt = torch.optim.AdamW(model.parameters(), lr=LR, betas=BETAS, eps=EPS, weight_decay=WEIGHT_DECAY)", "opt = torch.optim.SGD(model.parameters(), lr=LR, momentum=MOMENTUM, weight_decay=WEIGHT_DECAY, nesterov=NESTEROV)"),
+        None => text,
+    }
+}
+
+fn train_test_adamw(t: &TrainConformance, theta: &str) -> String {
     format!(
         r#"    from pskd import PskdDataset, collate
     from train import BETAS, DATA, EPS, GRAD_CLIP, LR, WEIGHT_DECAY, schedule
@@ -86,7 +110,7 @@ fn train_test(t: &TrainConformance, theta: &str) -> String {
         ctor = t.ctor,
         theta = theta,
         k = t.k,
-        call = crate::train::objective_call(&t.objective, t.key, false),
+        call = crate::train::objective_call(&t.objective, t.key, t.training),
     )
 }
 
@@ -126,9 +150,69 @@ pub struct OptimizerConformance {
     pub grad_clip: Option<String>,
     /// `constant`, `linear` or `cosine`, and the warm-up steps.
     pub schedule: (String, u64),
+    /// `sgd.step` against `torch.optim.SGD` (D224); `betas` and `eps` unread.
+    pub sgd: Option<crate::train::SgdSpec>,
 }
 
 fn optimizer_test(o: &OptimizerConformance) -> String {
+    match &o.sgd {
+        Some(sgd) => sgd_test(o, sgd),
+        None => adamw_test(o),
+    }
+}
+
+/// `sgd.step` against `torch.optim.SGD` plus `clip_grad_norm_` and the
+/// schedule, from the step's buffers; a state of the model, a buffer, is
+/// left as it is with its own buffer (D224).
+fn sgd_test(o: &OptimizerConformance, sgd: &crate::train::SgdSpec) -> String {
+    let sched = schedule_text(o);
+    let clip = match &o.grad_clip {
+        Some(c) => format!("    torch.nn.utils.clip_grad_norm_(model.parameters(), {c})\n"),
+        None => String::new(),
+    };
+    format!(
+        r#"    import math
+    model = {ctor}.to(DTYPE)
+    model.load_state_dict(flatten_params(inputs["θ"], model))
+    b = flatten_params(inputs["b"], model)
+    g = flatten_params(inputs["g"], model)
+    t, total = float(inputs["t"]), float(inputs["total"])
+    lr = {lr} * ({sched})
+    opt = torch.optim.SGD(model.parameters(), lr=lr, momentum={mu}, weight_decay={wd}, nesterov={nest})
+    for name, p in model.named_parameters():
+        p.grad = g[name].clone()
+        opt.state[p] = {{"momentum_buffer": b[name].clone()}}
+{clip}    opt.step()
+    exp_theta = flatten_params(expected[0], model)
+    exp_b = flatten_params(expected[1], model)
+    for name, p in model.named_parameters():
+        assert torch.allclose(p.detach(), exp_theta[name], rtol=RTOL, atol=ATOL), f"θ'.{{name}}: {{p.detach()}} vs {{exp_theta[name]}}"
+        if {mu} != 0:
+            assert torch.allclose(opt.state[p]["momentum_buffer"], exp_b[name], rtol=RTOL, atol=ATOL), f"b'.{{name}}"
+    for name, v in model.named_buffers():
+        assert torch.equal(v, exp_theta[name]), f"the state {{name}} changed"
+        assert torch.equal(b[name], exp_b[name]), f"the buffer of the state {{name}} changed"
+    return
+"#,
+        ctor = o.ctor,
+        lr = o.lr,
+        mu = sgd.momentum,
+        wd = sgd.weight_decay,
+        nest = if sgd.nesterov { "True" } else { "False" },
+    )
+}
+
+fn schedule_text(o: &OptimizerConformance) -> String {
+    let (kind, warmup) = &o.schedule;
+    let sched = match kind.as_str() {
+        "linear" => format!("min(1.0, t / {w}) * (1.0 - min(1.0, max(0.0, (t - {w}) / max(total - {w}, 1))))", w = *warmup as f64),
+        "cosine" => format!("min(1.0, t / {w}) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, (t - {w}) / max(total - {w}, 1)))))", w = *warmup as f64),
+        _ => "1.0".into(),
+    };
+    if *warmup == 0 && kind != "constant" { sched.replace("min(1.0, t / 0)", "1.0") } else { sched }
+}
+
+fn adamw_test(o: &OptimizerConformance) -> String {
     let (kind, warmup) = &o.schedule;
     let sched = match kind.as_str() {
         "linear" => format!("min(1.0, t / {w}) * (1.0 - min(1.0, max(0.0, (t - {w}) / max(total - {w}, 1))))", w = *warmup as f64),

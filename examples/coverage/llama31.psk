@@ -1,0 +1,143 @@
+-- llama31.psk — Llama 3.1 8B Instruct (meta-llama/Llama-3.1-8B-Instruct,
+-- its config.json), to run its published weights (plan 0.19.0 step 6,
+-- D227): `experiments/llama/hf_to_pskd.py --map llama31` converts the
+-- checkpoint, its leaves in this file's declaration order, with no
+-- permutation. Nothing of the model is substituted.
+--
+-- The architecture is llama3.psk's (Llama 3.2 1B), at 8B's configuration,
+-- with two differences the checkpoint's config.json states: Llama 3's
+-- frequency scaling by a factor of 8, not 32, and a head of the model's own
+-- (`tie_word_embeddings` false). An import cannot give it: an imported
+-- file's constants are its own, and its functions are not imported, so the
+-- file is written whole, llama3.psk's lines with 8B's numbers.
+const V  : nat = 128256    -- vocabulary
+const D  : nat = 4096      -- hidden_size
+const H  : nat = 32        -- num_attention_heads
+const HD : nat = D / H     -- head_dim, 128
+const G  : nat = 8         -- num_key_value_heads
+const P  : nat = H / G     -- query heads per key-value head
+const FF : nat = 14336     -- intermediate_size
+const L  : nat = 32        -- num_hidden_layers
+static assert D % H == 0
+static assert H % G == 0
+static assert HD % 2 == 0
+
+dim B
+dim T <= 131072            -- max_position_embeddings
+
+type Tokens = idx[V][batch: B, seq: T]
+type Acts   = ℝ[batch: B, seq: T, model: D]
+type Mask   = bool[seq: T, seq2: T]
+
+-- ω_r = base^(−2r/HD), `rope_theta` 500 000, then Llama 3's scaling
+-- (`rope_scaling`: factor 8, low_freq_factor 1, high_freq_factor 4,
+-- original_max_position_embeddings 8192). With L the original context, a
+-- wavelength 2π/ω shorter than L/hi is kept, one longer than L/lo divided
+-- by k, and those between interpolated: s = clamp((L·ω/2π − lo)/(hi − lo),
+-- 0, 1), ω' = ω·((1 − s)/k + s). 2π is binary64's 2·π, as `math.pi` is.
+fn frequencies(base : f64 = 5e5, k : f64 = 8.0, lo : f64 = 1.0, hi : f64 = 4.0,
+               context : f64 = 8192.0, two_pi : f64 = 6.283185307179586)
+    -> ℝ[rot: HD/2] =
+  let ω = exp(-(2 : ℝ) * real(positions(rot: HD/2)) / (HD : ℝ) * log(real(base)))
+  let s = clamp((real(context) * ω / real(two_pi) - real(lo)) / real(hi - lo), (0 : ℝ), (1 : ℝ))
+  ω * (((1 : ℝ) - s) / real(k) + s)
+
+-- φ[t, r] = t · ω'_r.
+fn angles() -> ℝ[seq: T, rot: HD/2] =
+  ein[seq, rot](real(positions(seq: T)) * frequencies())
+
+-- The rotation of the pairs (r, r + HD/2) of a head; `x` has `seq` just
+-- before `hd`, the angle broadcast by name over the pair and the heads.
+fn rope(φ : ℝ[seq: T, rot: HD/2], x : ℝ[..., seq: T, hd: HD]) -> ℝ[..., seq: T, hd: HD] =
+  let p  = split(axis hd, pair: 2, rot: HD/2, x)
+  let x0 = p[pair: 0..1]
+  let x1 = p[pair: 1..2]
+  let c  = cos(φ)
+  let s  = sin(φ)
+  merge(axis pair, axis rot, concat(axis pair, x0 * c - x1 * s, x1 * c + x0 * s))
+
+-- `rms_norm_eps` 1e-5. Hugging Face's LlamaRMSNorm: x / √(mean(x²) + ε) · γ.
+module RMSNorm {
+  param γ : ℝ[model: D]  init = ones
+  fn apply(x : ℝ[..., model: D]) -> ℝ[..., model: D] =
+    x / sqrt(mean(axis model, x * x) + real(1e-5)) * γ
+}
+
+fn silu(x : ℝ[...]) -> ℝ[...] = x * sigmoid(x)
+
+-- A projection is `x · w`, `w : ℝ[in, out]`: Hugging Face's `weight`
+-- transposed (its Linear stores ℝ[out, in]).
+module SwiGLU {
+  param gate : ℝ[model: D, ff: FF]  init = normal(std = 0.02)
+  param up   : ℝ[model: D, ff: FF]  init = normal(std = 0.02)
+  param down : ℝ[ff: FF, model: D]  init = normal(std = 0.02)
+  fn apply(x : Acts) -> Acts = (silu(x · gate) * (x · up)) · down
+}
+
+-- 32 query heads over 8 key-value heads: query head g·P + p reads key-value
+-- head g, as `repeat_kv` reads it. Every weight is read whole by `·`, so
+-- that a realization may store any of them as integers; the projections'
+-- results are split, not the weights. `rope` wants `seq` just before `hd`,
+-- so the queries and keys are laid out with the heads first by an `ein`
+-- that sums nothing.
+module Attention {
+  param wq : ℝ[model: D, qout: D]     init = normal(std = 0.02)
+  param wk : ℝ[model: D, kvout: G*HD] init = normal(std = 0.02)
+  param wv : ℝ[model: D, kvout: G*HD] init = normal(std = 0.02)
+  param wo : ℝ[headhd: D, model: D]   init = normal(std = 0.02)
+
+  fn apply(x : Acts, mask : Mask, φ : ℝ[seq: T, rot: HD/2]) -> Acts =
+    let q4 = split(axis rest, per: P, hd: HD, split(axis qout, groups: G, rest: P*HD, x · wq))
+    let q = rope(φ, ein[batch, groups, per, seq, hd](q4))
+    let k = rope(φ, ein[batch, groups, seq, hd](split(axis kvout, groups: G, hd: HD, x · wk)))
+    let v = split(axis kvout, groups: G, hd: HD, x · wv)
+    let s = ein[batch, groups, per, seq, seq2](q * k) / sqrt(HD : ℝ)
+    let a = softmax(axis seq2, s, where = mask)
+    let o = ein[batch, seq, groups, per, hd](a * v)
+    heads(merge(axis per, axis hd, o)) · wo
+}
+
+-- The heads joined back into one axis: `merge` leaves the axis it makes
+-- unnamed, and this signature names it, so that a second `merge` can select
+-- it.
+fn heads(x : ℝ[batch: B, seq: T, groups: G, rest: P*HD]) -> ℝ[batch: B, seq: T, headhd: D] =
+  merge(axis groups, axis rest, x)
+
+module Block {
+  use attn : Attention
+  use ff   : SwiGLU
+  use n1, n2 : RMSNorm
+  fn apply(x : Acts, mask : Mask, φ : ℝ[seq: T, rot: HD/2]) -> Acts =
+    let x = x + attn.apply(n1.apply(x), mask, φ)
+    x + ff.apply(n2.apply(x))
+}
+
+-- `tie_word_embeddings` is false: the logits are the final states against
+-- the model's own head, Hugging Face's `lm_head` transposed.
+module Llama31 {
+  param tok  : ℝ[vocab: V, model: D]  init = normal(std = 0.02)
+  use blocks : stack{L}(Block)
+  use norm   : RMSNorm
+  param head : ℝ[model: D, vocab: V]  init = normal(std = 0.02)
+
+  fn apply(ids : Tokens) -> ℝ[batch: B, seq: T, vocab: V] =
+    norm.apply(blocks.apply(embed(tok, ids), causal_mask(seq: T), angles())) · head
+}
+
+-- The logits of a whole context: a prompt, and the tokens generated after
+-- it, given in full (teacher forcing). Position t's logits predict token
+-- t + 1.
+fn logits(θ : params Llama31, ids : Tokens) -> ℝ[batch: B, seq: T, vocab: V] =
+  Llama31.apply(θ, ids)
+
+-- The greedy decision at every position, read off the logits with no loop:
+-- the token of the largest logit, the greatest index among equal maxima.
+fn greedy(θ : params Llama31, ids : Tokens) -> idx[V][batch: B, seq: T] =
+  argmax(Llama31.apply(θ, ids))
+
+-- One decoder block on the states before it, with the mask and the angles
+-- `Llama31.apply` gives every block: what the exact reference runs of the
+-- model apart, the whole being too large for it at 128 bits (plan 0.19.0
+-- step 7, D228), block 0 on a prompt's embeddings.
+fn block(θ : params Block, x : Acts) -> Acts =
+  Block.apply(θ, x, causal_mask(seq: T), angles())

@@ -1,0 +1,14 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_repeat_count.psk
+---
+[E1007] Error: the count of `repeat` must be a positive constant
+   ,-[ examples/tests/diag/shape_repeat_count.psk:5:47 ]
+   |
+ 5 | fn f(x : ℝ[t: 4]) -> ℝ[] = sum(repeat(axis t, N, x))
+   |                                               |  
+   |                                               `-- not a positive constant
+   | 
+   | Note: the repeated axis's length is the count times the axis's, and its element `j` reads `⌊j / n⌋`: the count is a literal or a `const`
+---'

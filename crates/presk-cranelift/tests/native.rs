@@ -154,6 +154,10 @@ fn examples_conform() {
         ("examples/tests/data/stack_prefix_grad.psk", &[], "loss_grad", &[("B", 3)]),
         ("examples/tests/train/mlp_regression.psk", &[], "loss", &[("B", 4)]),
         ("examples/coverage/bert.psk", BERT_TINY, "BertSquad.apply", &[("B", 2), ("T", 8)]),
+        // `batch_norm` over its states, its gradient, `sgd.step` (D224).
+        ("examples/tests/train/bn_sgd.psk", &[], "Reg.apply", &[("B", 4)]),
+        ("examples/tests/train/bn_sgd.psk", &[], "loss_grad", &[("B", 4)]),
+        ("examples/tests/train/bn_sgd.psk", &[], "sgd.step", &[("B", 4)]),
     ];
     let mut report = String::new();
     for (rel, consts, entry, dims) in cases {
@@ -247,6 +251,24 @@ fn primitives_conform() {
         (PrimOp::Slice { axis: "seq".into(), lo: presk_types::dim::DimExpr::nat(0), hi: presk_types::dim::DimExpr::nat(3) }, vec![ids.clone()]),
         (PrimOp::SliceVjp { axis: "seq".into(), lo: presk_types::dim::DimExpr::nat(1), hi: presk_types::dim::DimExpr::nat(3) }, vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("model"), 4)], 16)]),
         (PrimOp::Concat { axis: "seq".into() }, vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("model"), 4)], 17)]),
+        // plan 0.19.0 step 1 (D222): a window, strided and padded on both
+        // sides, one dilated and padded after the axis alone, and the
+        // overlap-add, its adjoint.
+        (PrimOp::Window(win("seq", "k", 2, 2, 1, (1, 1))), vec![sm.clone()]),
+        (PrimOp::Window(win("model", "k", 3, 1, 2, (0, 1))), vec![sm.clone()]),
+        (PrimOp::WindowVjp(win("seq", "k", 2, 2, 1, (1, 1))), vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("k"), 2), ax(Some("model"), 4)], 18)]),
+        (PrimOp::WindowVjp(win("model", "k", 2, 1, 1, (1, 1))), vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 3), ax(Some("model"), 5), ax(Some("k"), 2)], 19)]),
+        // plan 0.19.0 step 2 (D223): a max and a min over an axis, plain
+        // and over a mask, the indicators of their positions, `repeat`, and
+        // a mask's window, `false` in its padding. The mask's rows along
+        // `model` each allow a position.
+        (PrimOp::MaxAxis { axis: "model".into() }, vec![sm.clone()]),
+        (PrimOp::MinAxis { axis: "seq".into() }, vec![sm.clone()]),
+        (PrimOp::MaxAxis { axis: "model".into() }, vec![sm.clone(), idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
+        (PrimOp::MaxIndicator { axis: "seq".into() }, vec![sm.clone()]),
+        (PrimOp::MinIndicator { axis: "model".into() }, vec![sm.clone(), idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
+        (PrimOp::Repeat { axis: "seq".into(), n: 2 }, vec![sm.clone()]),
+        (PrimOp::Window(win("seq", "k", 2, 1, 1, (1, 0))), vec![idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
         (PrimOp::SplitHeads { h: 2, hd: 2 }, vec![sm.clone()]),
         (PrimOp::MergeHeads { h: 2, hd: 2 }, vec![q.clone()]),
         (PrimOp::SumTo, vec![x.clone(), row.clone()]),
@@ -294,7 +316,7 @@ fn native_training_matches_reference() {
     let (mut core, _) = presk_core::lower(&prog, &typed);
     presk_core::ad::transform(&mut core);
     let fns = prepare_training(&mut core, &prog, &typed).unwrap();
-    let opts = TrainOptions { data: None, steps: Some(200), epochs: None, seed: 0, bits: 256, realize: Realization::uniform(Dtype::F64), ckpt: None, checkpoints: false };
+    let opts = TrainOptions { data: None, steps: Some(200), epochs: None, seed: 0, bits: 256, realize: Realization::uniform(Dtype::F64), ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
     let reference = train(&mut presk_rt::InterpBackend::new(&core, &prog, 256), &core, &prog, &typed, &fns, &opts, |_| {}).unwrap();
     for (realize, bound) in [(Realization::uniform(Dtype::F64), 1e-9), (Realization::uniform(Dtype::F32), 1e-3)] {
         let o = TrainOptions { realize: realize.clone(), ..opts.clone() };
@@ -321,6 +343,56 @@ fn native_training_matches_reference() {
         assert!(w < bound, "{realize:?}: relative gap {w:.3e} after 200 steps");
         assert!((native.logs.last().unwrap().loss - reference.logs.last().unwrap().loss).abs() < bound);
         eprintln!("native {realize:?} vs reference after 200 steps: worst relative gap {w:.3e}");
+    }
+}
+
+/// A training run with states (plan 0.19.0 step 3, D224): `bn_sgd.psk`'s
+/// six steps, `batch_norm` over each batch updating its two states, then
+/// `sgd.step`, on the kernel interpreter and natively in each uniform type,
+/// give the same bits, the parameters, the states and SGD's buffers; and in
+/// `f64` the reference's to within 10⁻¹².
+#[test]
+fn training_with_states_conforms() {
+    use presk_train::{TrainOptions, prepare_training, train};
+    chdir_root();
+    let mut sm = SourceMap::new();
+    let id = sm.load(Path::new("examples/tests/train/bn_sgd.psk")).unwrap();
+    let (program, _) = parse_file(&sm, id);
+    let (prog, _) = elab::elaborate(&mut sm, id, program, &Options::default());
+    let (typed, _) = check::check(&sm, &prog);
+    let (mut core, diags) = presk_core::lower(&prog, &typed);
+    assert!(diags.is_empty(), "{}", render_all(&diags, &sm, false));
+    presk_core::ad::transform(&mut core);
+    let fns = prepare_training(&mut core, &prog, &typed).unwrap();
+    assert_eq!(fns.writes.iter().map(|w| w.dotted()).collect::<Vec<_>>(), ["bn.mean", "bn.var"]);
+    let opts = TrainOptions { data: None, steps: Some(6), epochs: None, seed: 0, bits: 256, realize: Realization::uniform(Dtype::F64), ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
+    let reference = train(&mut presk_rt::InterpBackend::new(&core, &prog, 256), &core, &prog, &typed, &fns, &opts, |_| {}).unwrap();
+    let leaves = |v: &Value| {
+        let mut out = Vec::new();
+        v.clone().map_leaves(&mut |l| {
+            if let Value::Real(t) = l {
+                out.push(t.data.to_f64().to_vec());
+            }
+            l.clone()
+        });
+        out
+    };
+    for d in [Dtype::F64, Dtype::F32, Dtype::BF16, Dtype::F16, Dtype::E8M15] {
+        let realize = Realization::uniform(d);
+        let o = TrainOptions { realize: realize.clone(), ..opts.clone() };
+        let kernel = train(&mut presk_kernel::KernelBackend::new(&core, &prog, &realize), &core, &prog, &typed, &fns, &o, |_| {}).unwrap();
+        let native = train(&mut native_backend(&core, &prog, &realize).unwrap(), &core, &prog, &typed, &fns, &o, |_| {}).unwrap();
+        let bits = |v: &Value| leaves(v).into_iter().flatten().map(f64::to_bits).collect::<Vec<_>>();
+        assert_eq!(bits(&kernel.theta), bits(&native.theta), "{d:?}: θ after 6 steps, states included");
+        assert_eq!(bits(&kernel.state), bits(&native.state), "{d:?}: SGD's buffers after 6 steps");
+        assert_ne!(leaves(&kernel.theta)[5], leaves(&reference.theta0)[5], "{d:?}: the running mean moved");
+        if d == Dtype::F64 {
+            for (r, n) in leaves(&reference.theta).iter().zip(leaves(&native.theta)) {
+                for (a, b) in r.iter().zip(&n) {
+                    assert!((a - b).abs() <= 1e-12 * (1.0 + a.abs()), "f64 against the reference: {a} vs {b}");
+                }
+            }
+        }
     }
 }
 
@@ -693,4 +765,11 @@ fn a_dropout_mask_drawn_apart_is_drawn_in_order() {
             }
         }
     }
+}
+
+/// A window of numbers (D222): `axis`, the new axis `off` of `k`, the
+/// stride, the dilation and the padding.
+fn win(axis: &str, off: &str, k: u64, stride: u64, dilation: u64, pad: (u64, u64)) -> presk_core::ir::Window {
+    use presk_types::dim::DimExpr;
+    presk_core::ir::Window { axis: axis.into(), off: off.into(), k: DimExpr::nat(k), stride, dilation, pad: (DimExpr::nat(pad.0), DimExpr::nat(pad.1)) }
 }

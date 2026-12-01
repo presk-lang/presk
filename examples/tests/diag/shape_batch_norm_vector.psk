@@ -1,0 +1,14 @@
+-- E2003: `batch_norm`'s vectors are vectors of the channel axis by its name
+-- (D224): a vector broadcasts into the operand by the axis's name, wherever
+-- the axis is, and an unnamed one would align with the last axis.
+dim B
+
+module Norm{C : dim} {
+  param weight : ℝ[C] init = ones
+  param bias   : ℝ[ch: C]
+  state mean   : ℝ[ch: C]
+  state var    : ℝ[ch: C] init = ones
+
+  fn apply(x : ℝ[batch: B, ch: C, w: 4]) -> ℝ[batch: B, ch: C, w: 4] =
+    batch_norm(axis ch, x, weight, bias, mean, var)
+}

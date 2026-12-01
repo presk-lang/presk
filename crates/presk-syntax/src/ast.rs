@@ -115,11 +115,17 @@ pub struct TyParam {
 
 #[derive(Clone, Debug)]
 pub enum Member {
-    /// `param a, b : ty [init = expr]`
-    Param { names: Vec<Ident>, ty: Ty, init: Option<Expr>, span: Span },
+    /// `param a, b : ty [init = expr]`, or `state a, b : ty [init = expr]`
+    /// with `state` (plan 0.19.0 step 3, D224): a leaf of the module's tree
+    /// that the gradient does not reach and no optimizer updates.
+    Param { names: Vec<Ident>, ty: Ty, init: Option<Expr>, state: bool, span: Span },
     /// `use a, b : modexpr`
     Use { names: Vec<Ident>, module: ModExpr, span: Span },
     Fn(FnDecl),
+    /// `static assert cond` on the module's type parameters (plan 0.19.0
+    /// step 3, D224): a fact of the module, assumed in its functions and
+    /// an obligation at every call that instantiates them.
+    Assert { cond: Expr, span: Span },
 }
 
 /// A module expression: `Linear{D, D}`, `ff.MLP{D, 4*D}`, `stack{L}(Block)`,

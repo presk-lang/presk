@@ -21,16 +21,24 @@ both at tiny constants, `make bert` runs BERT at MLPerf's constants and
 
 | Family | MLPerf benchmarks | Status | What is missing |
 |---|---|---|---|
-| Transformer encoder | BERT-large (training and inference) | **expressible**, `examples/coverage/bert.psk`; inference **runs** at MLPerf's constants, natively and exactly | — |
-| Transformer decoder | GPT-3, GPT-J 6B, Llama 2 70B, Llama 3.1 405B | **expressible** exactly, rotary positions included, `examples/coverage/llama.psk` (since 0.17.0 step 6, D179); one block **runs** at Llama 2 7B's width, natively and exactly (D104, with a learned position table then), and a budget is **solved** on it (D106) | — |
+| Transformer encoder | BERT-large (training and inference) | **expressible**, `examples/coverage/bert.psk`; inference **runs** at MLPerf's constants, natively and exactly; on MLPerf's SQuAD checkpoint, `examples/coverage/bert_squad.psk`, its start and end logits in `f64` are the reference's within 7.1·10⁻¹⁴ on 16 features, and in `f32` no answer span of 100 differs from the reference's in `float32`; its fine-tuning's AdamW step is the reference's under autograd in `float64` but for the moments of two biases whose gradient is exactly zero, rounding noise on both sides (D227) | — |
+| Transformer decoder | GPT-3, GPT-J 6B, Llama 2 70B, Llama 3.1 405B | **expressible** exactly, rotary positions included, `examples/coverage/llama.psk` (since 0.17.0 step 6, D179); one block **runs** at Llama 2 7B's width, natively and exactly (D104, with a learned position table then), and a budget is **solved** on it (D106); Llama 3.1 8B Instruct **runs** on its published weights, `examples/coverage/llama31.psk`, its parameters held in their `bf16`: its logits in `f64` are `transformers`' in `float64` within 5.1·10⁻¹³ on 8 prompts, and in `f32` no greedy decision of 48 740 differs from the reference's in `float32` (D227) | — |
 | Mixture of experts | Mixtral 8×7B | not expressible | top-*k*; indexing a stacked parameter tree by a runtime value |
-| Convolutional vision | ResNet-50, RetinaNet, 3D U-Net, Stable Diffusion | not expressible | convolution, pooling, batch and instance normalization; transposed convolution |
-| Detection post-processing | RetinaNet | outside the language | non-maximum suppression is data-dependent control flow |
+| Convolutional vision | ResNet-50, YOLO11-L, RetinaNet, 3D U-Net, Stable Diffusion | ResNet-50 v1.5 **expressible** and **runs** on MLPerf's weights, `examples/coverage/resnet50.psk`: its logits in `f64` are the reference's within 2.6·10⁻¹⁵, and in `f32` no top-1 decision of 1 000 differs from the reference's (D225); YOLO11-L **expressible** and **runs** on Ultralytics' weights, `examples/coverage/yolo11.psk`, its attention blocks included: its raw head outputs in `f64` are the model's in double within 4.4·10⁻¹⁴, and in `f32` none of the 5 540 detections the predictor keeps on 100 COCO images differs from the model's in `float32` (D226); convolution as `ein` over `window` (0.19.0 step 1), pooling (step 2), batch normalization with its running statistics as a module's `state` (step 3); ResNet-20 for CIFAR-10 is `examples/coverage/resnet20.psk`, whose SGD step from PyTorch's initialization gives PyTorch's in `float64` (D224) | instance normalization; transposed convolution as a forward operator (a window's adjoint is one); a tiled convolution (ResNet-50's forward pass is 8.2× PyTorch's at best, D225) |
+| Detection post-processing | RetinaNet, YOLO11-L | outside the language: YOLO11-L's decoding (the bins' expectation, the anchors' grid, the scores' sigmoid) is in its program, its non-maximum suppression on the host, as Ultralytics' predictor runs it (D226) | non-maximum suppression is data-dependent control flow |
+| Speech recognition | Whisper Large v3 (RNN-T before it) | Whisper Large v3 **expressible** and **runs** on its published weights, `examples/coverage/whisper.psk`: the encoder's two convolutions and 32 blocks, the decoder's 32 blocks of causal self-attention and attention to the encoder's states, its logits read with teacher forcing on a whole transcript (D226); the log-mel front end is the data's preparation and the decoding loop the host's | — |
 | Recommendation | DLRM-dcnv2 | not expressible | embedding bags over variable-length index lists |
 | Graph | R-GAT | not expressible | reductions segmented by a runtime index |
 
-Two of the seven families are expressible, and they are the transformer
-families — which is where the suite itself has been moving.
+The transformer families were the first expressible — which is where the
+suite itself has been moving. Since version
+0.19.0's step 4 a third has its first program: ResNet-50, the convolutional
+family's MLPerf model, on MLPerf's weights (D225); since step 5 its
+detection model too, YOLO11-L, and the speech model, Whisper Large v3, each
+on its published weights (D226); since step 6 the core's two others on
+their published weights, BERT-large on SQuAD with its fine-tuning's step
+and Llama 3.1 8B Instruct (D227); the family's other models wait for the
+constructs the table names.
 
 ## What the two transcriptions show
 

@@ -217,7 +217,10 @@ bf16, f16 and e8m15").
 - **The SCoP mode** prints a nest of either type over arrays of
   `uint16_t` or `presk_e8m15`, and its driver draws the inputs rounded once
   from `f64`, as presk rounds them. Polly takes each static-control nest of
-  the test set in the five types as one SCoP of its loops (2 076), and each
+  the test set in the five types as one SCoP of its loops (2 076; 2 300
+  since 0.19.0 step 1 added the windows' three entries; 2 886 since step 2
+  added the pools' four; 3 087 since step 3 added the BatchNorm's three),
+  and each
   gather or scatter (95) as one only when non-affine accesses are allowed,
   the rule of the other three types.
 - **The LLVM backend**, whose kernels this printer prints, runs both
@@ -285,9 +288,13 @@ no operation changed (D78).
 
 **The kernels** (step 1, `presk-export-c/tests/kernels.rs`): an executor
 over the compiled C, loaded with `dlopen`, runs inside the kernel backend,
-bit-identical to the native backend on the conformance suite's 47 primitive
+bit-identical to the native backend on the conformance suite's 58 primitive
 cases (41 until 0.16.1; `max`, `min`, two slices, `slice_vjp` and `concat`
-since 0.17.0 step 6, 846 runs) in `f64`, `f32` and `bf16`, scalar and in lanes, on the 1 491 layouts and
+since 0.17.0 step 6, 846 runs; two `window`s and two overlap-adds,
+`window_vjp`, since 0.19.0 step 1, their padded positions guarded by
+integer comparisons, D222; a max and a min over an axis, a masked max, the
+two indicators of their positions, `repeat` and a mask's window since
+0.19.0 step 2, D223) in `f64`, `f32` and `bf16`, scalar and in lanes, on the 1 491 layouts and
 1 618 thread splits of the four nests of attention, and on hand-written
 kernels, every range cut three ways. Each transcendental function is
 bit-identical to the `libm` crate on 10⁶ inputs, and each `f32` one on every
@@ -309,9 +316,11 @@ program is exported twice, structured and straight-line, and the two give
 the same output file.
 
 **binary16 and `e8m15`** (0.18.2 step 3, D217). The kernel printer's
-check takes the two formats beside the three: the 47 primitive cases in
-the five types, scalar and in lanes (1 410 runs), as SCoPs (231 distinct
-kernels) and on integer weights (5 400 runs), and every layout of the four
+check takes the two formats beside the three: the primitive cases in
+the five types, scalar and in lanes (1 410 runs on the 47 cases, 1 530 on
+the 51 since 0.19.0 step 1, 1 740 on the 58 since step 2), as SCoPs (231
+distinct kernels, 251, 282) and on integer weights (5 400 runs, 5 880,
+6 600), and every layout of the four
 nests of attention (1 853 points and 2 062 splits), each the native
 backend's bits. `presk_convert` between every two of the five types is
 `Buf::of`'s, bit for bit, and `.psk.d` version 3 files of binary16 and
@@ -343,7 +352,7 @@ test set's sizes the plans state tiles, lanes and packs but no split, so
 the course GPT at `B = 16` and those tests are what reach threads.
 
 **Integer weights.** The kernel printer's check covers integer inputs: the
-47 primitive cases with every real operand quantized in `int8` and `int4`, the
+primitive cases with every real operand quantized in `int8` and `int4`, the
 scales constant along the first axis or the last, in the three types,
 scalar and in lanes (3 240 runs since 0.17.0 step 6, 2 880 before), and the four nests' layouts with an
 operand quantized (500 points and 568 splits in each width).
@@ -574,6 +583,9 @@ kernel is the native backend's at point zero, printed in another form:
 - a branch on a computed value that only assigns scalars (a softmax's
   running maximum, an argmax) as a selection of each value, `m = x > m ? x :
   m`, its condition computed once when it selects two;
+- a window's guard (0.19.0 step 1, D222), `if (2*i2 + i3 - 1 >= 0)`, an
+  affine comparison of the loop variables, as it is: static control,
+  whatever it guards;
 - the transcendental functions declared `const` in the file, and
   `presk_rt.h`'s conversions `const` (`PRESK_CONST`), which changes no code
   of the other programs, the compiler seeing their bodies already;

@@ -1,0 +1,13 @@
+---
+source: crates/presk-cli/tests/run_diag.rs
+expression: snap
+input_file: examples/tests/diag/run_max_axis.psk
+---
+$ presk run examples/tests/diag/run_max_axis.psk --entry top --dim B=2 --dim T=0
+[E7003] Error: `top` is refused at the dimensions given: `max axis t` takes the max over the axis `t`, of length 0 (`T` = 0)
+   ,-[ examples/tests/diag/run_max_axis.psk:8:48 ]
+   |
+ 8 | fn top(x : ℝ[batch: B, t: T]) -> ℝ[batch: B] = max(axis t, x)
+   |                                                ^^^^^^^|^^^^^^  
+   |                                                       `-------- undefined at the dimensions given
+---'

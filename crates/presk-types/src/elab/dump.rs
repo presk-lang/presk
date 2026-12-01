@@ -32,7 +32,7 @@ pub fn dump(p: &ElabProgram) -> String {
             let tps: Vec<String> = m.typarams.iter().map(|v| p.dim_name(*v)).collect();
             out.push_str(&format!("module {}{} {{\n", m.name, if tps.is_empty() { String::new() } else { format!("{{{} : dim}}", tps.join(" ")) }));
             for pd in &m.params {
-                out.push_str(&format!("  param {} : {}{}\n", pd.name, pd.ty.display(&n), if pd.init.is_some() { "  init" } else { "" }));
+                out.push_str(&format!("  {} {} : {}{}\n", if pd.state { "state" } else { "param" }, pd.name, pd.ty.display(&n), if pd.init.is_some() { "  init" } else { "" }));
             }
             for ud in &m.uses {
                 out.push_str(&format!("  use {} : {}\n", ud.name, ud.module.display(&n)));
@@ -57,8 +57,13 @@ pub fn dump(p: &ElabProgram) -> String {
         for (items, _) in &u.inference {
             out.push_str(&format!("inference serve ({} items)\n", items.len()));
         }
-        for (i, (_, ok)) in u.asserts.iter().enumerate() {
-            out.push_str(&format!("static assert #{}: {}\n", i + 1, if *ok { "discharged" } else { "FAILED" }));
+        for (i, (_, how)) in u.asserts.iter().enumerate() {
+            let how = match how {
+                super::Asserted::Proved => "discharged",
+                super::Asserted::Assumed => "assumed",
+                super::Asserted::Failed => "FAILED",
+            };
+            out.push_str(&format!("static assert #{}: {how}\n", i + 1));
         }
     }
     let mut implicit: Vec<String> = p.dims.iter().filter(|d| d.origin == DimOrigin::Implicit).map(|d| d.name.clone()).collect();

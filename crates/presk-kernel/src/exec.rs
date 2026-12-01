@@ -726,6 +726,16 @@ impl<E: Elem> Env<'_, E> {
                     CmpOp::Eq => x == y,
                 }
             }
+            Expr::ICmp(op, a, b) => {
+                let (x, y) = (self.eval_i(a), self.eval_i(b));
+                match op {
+                    CmpOp::Lt => x < y,
+                    CmpOp::Le => x <= y,
+                    CmpOp::Gt => x > y,
+                    CmpOp::Ge => x >= y,
+                    CmpOp::Eq => x == y,
+                }
+            }
             _ => self.eval_i(e) != 0,
         }
     }
@@ -1025,7 +1035,7 @@ fn reads_output(k: &Kernel) -> bool {
         match e {
             Expr::Load(b, ix) | Expr::VLoad(b, ix) => *b == out || ix.iter().any(|x| expr(x, out)),
             Expr::LoadI(_, ix) => ix.iter().any(|x| expr(x, out)),
-            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::VBin(_, a, b) => expr(a, out) || expr(b, out),
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) | Expr::VBin(_, a, b) => expr(a, out) || expr(b, out),
             Expr::Select(c, a, b) => expr(c, out) || expr(a, out) || expr(b, out),
             Expr::Un(_, a) | Expr::ToF(a) | Expr::ToI(a) | Expr::VSplat(a) => expr(a, out),
             Expr::F(_) | Expr::I(_) | Expr::Iv(_) | Expr::Sv(_) | Expr::Si(_) | Expr::Vv(_) => false,
@@ -1052,7 +1062,7 @@ fn exact_ops(k: &Kernel, arith: Format) -> Result<(), String> {
                 _ => Some(format!("{op:?}").to_lowercase()),
             },
             Expr::Bin(BinOp::Div, ..) | Expr::VBin(BinOp::Div, ..) => Some("a division".into()),
-            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::VBin(_, a, b) => expr(a).or_else(|| expr(b)),
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) | Expr::VBin(_, a, b) => expr(a).or_else(|| expr(b)),
             Expr::Select(c, a, b) => expr(c).or_else(|| expr(a)).or_else(|| expr(b)),
             Expr::ToF(a) | Expr::ToI(a) | Expr::VSplat(a) => expr(a),
             Expr::Load(_, ix) | Expr::LoadI(_, ix) | Expr::VLoad(_, ix) => ix.iter().find_map(expr),

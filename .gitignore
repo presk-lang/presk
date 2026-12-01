@@ -3,6 +3,7 @@
 /.venv
 /.venv-zig
 /.venv-hf
+/.venv-yolo
 /.llvm
 /.gappa
 /.tuning

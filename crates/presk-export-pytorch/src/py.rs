@@ -31,11 +31,15 @@ pub(crate) struct Printer<'a> {
     extra: Vec<DimVar>,
     /// Counter for the temporaries of stacked calls hoisted out of expressions.
     temps: usize,
+    /// The functions that take the `training` switch (D224): those `uses
+    /// Rand` and those that reach a `batch_norm`.
+    training: std::collections::HashSet<FnId>,
 }
 
 impl<'a> Printer<'a> {
     pub(crate) fn new(sm: &'a SourceMap, elab: &'a ElabProgram, typed: &'a TypedProgram, opts: &'a Options, unit: usize, diags: &'a mut Vec<Diagnostic>) -> Self {
-        Printer { sm, elab, typed, opts, unit, diags, out: String::new(), indent: 0, module: None, fn_id: None, bound_dims: vec![], module_params: vec![], extra: vec![], temps: 0 }
+        let training = training_fns(elab, typed);
+        Printer { sm, elab, typed, opts, unit, diags, out: String::new(), indent: 0, module: None, fn_id: None, bound_dims: vec![], module_params: vec![], extra: vec![], temps: 0, training }
     }
 
     fn line(&mut self, s: &str) {
@@ -237,6 +241,28 @@ impl<'a> Printer<'a> {
         }
         for member in &m.members {
             match member {
+                // A state is a buffer (D224): in the module's state dict, and
+                // not among its parameters, so no optimizer updates it.
+                Member::Param { names, init, state: true, .. } => {
+                    for n in names {
+                        let Some(p) = def.params.iter().find(|p| p.name == n.name) else { continue };
+                        let shape = self.py_shape(p.ty.shape().unwrap(), true);
+                        let value = match init {
+                            Some(Expr::Var { path }) if path.is_single("ones") => format!("torch.ones({shape})"),
+                            Some(Expr::Var { path }) if path.is_single("xavier_uniform") => format!("nn.init.xavier_uniform_(torch.empty({shape}))"),
+                            Some(Expr::Call { args, .. }) => {
+                                let std = args.iter().find_map(|a| match a {
+                                    Arg::Named { name, value } if name.name == "std" => Some(self.raw_expr(value)),
+                                    _ => None,
+                                }).unwrap_or_else(|| "1.0".into());
+                                format!("nn.init.normal_(torch.empty({shape}), std={std})")
+                            }
+                            _ => format!("torch.zeros({shape})"),
+                        };
+                        let ty = p.ty.display(&self.elab.names());
+                        self.line(&format!("self.register_buffer(\"{}\", {value})  # state {}", n.name, ty));
+                    }
+                }
                 Member::Param { names, init, .. } => {
                     for n in names {
                         let Some(p) = def.params.iter().find(|p| p.name == n.name) else { continue };
@@ -269,7 +295,7 @@ impl<'a> Printer<'a> {
                         self.line(&format!("self.{} = {ctor}", n.name));
                     }
                 }
-                Member::Fn(_) => {}
+                Member::Fn(_) | Member::Assert { .. } => {}
             }
         }
         self.indent -= 1;
@@ -341,13 +367,15 @@ impl<'a> Printer<'a> {
                 self.bound_dims.push((*v, n));
             }
         }
-        if sig.effects.iter().any(|e| e == "Rand") {
+        if self.training.contains(&fid) {
             // A `uses Rand` function takes the switch of `dropout`, off by
             // default and passed on to every `uses Rand` callee; `train.py`
             // turns it on (D54). Its keys are its parameters, as in the
             // program, and read by nothing: PyTorch draws `sample`'s tokens
             // and `dropout`'s masks from its own generator (plan 0.10.0 step
-            // 7b, D99).
+            // 7b, D99). A function that reaches a `batch_norm` takes it too,
+            // which normalizes by the batch and updates the running
+            // statistics when it is on (D224).
             params.push("training=False".into());
         }
         if !method {
@@ -499,13 +527,15 @@ impl<'a> Printer<'a> {
         }
     }
 
-    /// Whether `fid` is `uses Rand`, and so takes the `training` keyword.
+    /// Whether `fid` takes the `training` keyword: it `uses Rand`, or
+    /// reaches a `batch_norm` (D224).
     fn has_rand(&self, fid: FnId) -> bool {
-        self.elab.function(fid).effects.iter().any(|e| e == "Rand")
+        self.training.contains(&fid)
     }
 
     /// The keywords a call to `callee` passes on: the caller's own, when both
-    /// are `uses Rand` (the effect discipline makes the caller so).
+    /// take the switch (the effect discipline, and a call reaching a
+    /// `batch_norm`, make the caller so).
     fn rand_kwargs(&self, callee: FnId) -> Option<String> {
         (self.has_rand(callee) && self.fn_id.is_some_and(|f| self.has_rand(f))).then(|| "training=training".to_string())
     }
@@ -609,26 +639,7 @@ impl<'a> Printer<'a> {
             }
             n
         };
-        // Integer coefficients print as `4*D`; rational ones as `D // 12` (exact by construction).
-        let mut parts: Vec<String> = Vec::new();
-        for (v, c) in &e.coeffs {
-            let n = name(*v);
-            let term = if c.is_integer() {
-                let k = c.numer();
-                if *c == rat(1) { n } else { format!("{k}*{n}") }
-            } else if *c.numer() == 1.into() {
-                format!("{n} // {}", c.denom())
-            } else {
-                format!("{}*{n} // {}", c.numer(), c.denom())
-            };
-            parts.push(term);
-        }
-        if !e.constant.is_integer() {
-            parts.push(format!("({})", e.constant));
-        } else if e.constant != rat(0) {
-            parts.push(e.constant.numer().to_string());
-        }
-        parts.join(" + ")
+        py_dim(e, &name)
     }
 
     // ----- expressions ---------------------------------------------------
@@ -947,6 +958,39 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `window`'s operand padded (by `F.pad`, `fill` its value) and unfolded
+    /// (D222): its windows along `unfold`'s last axis, the axis position `k`
+    /// and the number of axes after it, which a caller moves the new axis
+    /// back after or reduces.
+    fn unfolded(&mut self, args: &[Arg], pos: &[&Expr], fill: &str) -> (String, i64, Option<i64>) {
+        let k = self.axis_pos(args, pos).unwrap_or(-1);
+        let rank = pos.first().and_then(|e| self.ty_of(e)).and_then(|t| t.shape().cloned()).map(|s| s.axes.len() as i64);
+        let mut len = "1".to_string();
+        let (mut stride, mut dilation, mut pad) = ("1".to_string(), "1".to_string(), None);
+        for a in args {
+            match a {
+                Arg::NamedAxis { value, .. } => len = self.dim_src(value),
+                Arg::Named { name, value } if name.name == "stride" => stride = self.dim_src(value),
+                Arg::Named { name, value } if name.name == "dilation" => dilation = self.dim_src(value),
+                Arg::Named { name, value: Expr::Tuple { elems, .. } } if name.name == "pad" && elems.len() == 2 => pad = Some((self.dim_src(&elems[0]), self.dim_src(&elems[1]))),
+                _ => {}
+            }
+        }
+        let mut e = pos.first().map(|e| self.expr_at(e, 90)).unwrap_or_else(|| "None".into());
+        // `F.pad` lists the last axis's padding first.
+        let after = if k < 0 { Some(-k - 1) } else { rank.map(|r| r - 1 - k) };
+        if let Some((p0, p1)) = pad.filter(|(p0, p1)| p0 != "0" || p1 != "0") {
+            let zeros = "0, 0, ".repeat(after.unwrap_or(0) as usize);
+            e = format!("F.pad({e}, ({zeros}{p0}, {p1}){fill})");
+        }
+        let span = if dilation == "1" { len } else { format!("{dilation} * ({len} - 1) + 1") };
+        e = format!("{e}.unfold({k}, {span}, {stride})");
+        if dilation != "1" {
+            e = format!("{e}[..., ::{dilation}]");
+        }
+        (e, k, after)
+    }
+
     /// The two operands `i` and `j` of a comparison, each aligned with the
     /// other as an arithmetic operator's are and bound to a temporary unless
     /// it is a name or a number, since a selection writes each twice.
@@ -1142,6 +1186,35 @@ impl<'a> Printer<'a> {
             }
             "grad" => format!("torch.func.grad({})", x(self, 0)),
             "matmul" => format!("{} @ {}", x(self, 0), x(self, 1)),
+            // `max(axis a, x)`, `min(axis a, x)` (D223): read backwards, so
+            // that a tie's gradient goes to the last position, as Presk's
+            // does (`amax` would split it); with a mask, the refused
+            // positions filled with an infinity no max takes, and `0` along a
+            // row the mask empties, as the kernels give.
+            "max" | "min" if args.iter().any(|a| matches!(a, Arg::Axis(_))) => {
+                let k = self.axis_pos(args, pos).unwrap_or(-1);
+                let a = x(self, 0);
+                let mask = args.iter().find_map(|a| match a {
+                    Arg::Named { name, value } if name.name == "where" => Some(value),
+                    _ => None,
+                });
+                match mask {
+                    None => format!("{a}.flip({k}).{name}(dim={k}).values"),
+                    Some(m) => {
+                        let mt = self.expr_at(m, 90);
+                        let mt = match (self.ty_of(m).and_then(|t| t.shape().cloned()), pos.first().and_then(|e| self.ty_of(e)).and_then(|t| t.shape().cloned())) {
+                            (Some(ms), Some(xs)) => self.broadcast_fix(&ms, &xs, mt),
+                            _ => mt,
+                        };
+                        let a = self.named_temp(a);
+                        let allowed = format!("_mask{}", self.temps);
+                        self.temps += 1;
+                        self.line(&format!("{allowed} = ({mt}).expand_as({a})"));
+                        let inf = if name == "max" { "-inf" } else { "inf" };
+                        format!("torch.where({allowed}.any(dim={k}), {a}.masked_fill(~{allowed}, float(\"{inf}\")).flip({k}).{name}(dim={k}).values, 0.0)")
+                    }
+                }
+            }
             // `max`, `min` and `clamp` as selections, so that a tie takes the
             // second operand and its gradient, as the reference assigns
             // (`torch.maximum` would split a tie's gradient in two).
@@ -1163,12 +1236,86 @@ impl<'a> Printer<'a> {
                 let k = self.axis_pos(args, pos).unwrap_or(-1);
                 format!("torch.cat(({}, {}), dim={k})", x(self, 0), x(self, 1))
             }
+            // `window` (D222): `unfold` on the padded tensor (`F.pad`), its
+            // windows spanning `d·(K − 1) + 1` positions read every `d`-th,
+            // and the new axis, which `unfold` puts last, moved after `a`.
+            "window" => {
+                // A mask's window pads with `False` (D223, question 88).
+                let fill = if pos.first().is_some_and(|e| matches!(self.ty_of(e), Some(Ty::Truth(_)))) { ", value=False" } else { "" };
+                let (e, k, after) = self.unfolded(args, pos, fill);
+                match (k, after) {
+                    (-1, _) | (_, Some(0)) => e,
+                    (k, _) if k < 0 => format!("{e}.movedim(-1, {k})"),
+                    (k, _) => format!("{e}.movedim(-1, {})", k + 1),
+                }
+            }
+            // `max_pool` (D223): the windows of the operand padded with
+            // `-inf`, which no max takes since every window reads an element
+            // of the axis (`E2018`), their maximum along `unfold`'s last
+            // axis, read backwards so that the gradient goes to the last of
+            // equal maxima, as Presk's does.
+            "max_pool" => {
+                let (e, _, _) = self.unfolded(args, pos, ", value=float(\"-inf\")");
+                format!("{e}.flip(-1).max(dim=-1).values")
+            }
+            // `repeat(axis a, n, x)` (D223): its operand is the second
+            // positional argument.
+            // `F.batch_norm` over the channel axis moved to `dim=1`, under
+            // the `training` switch: the batch's statistics and the running
+            // ones updated in place when it is on, the running ones otherwise
+            // (D224).
+            "batch_norm" => {
+                let k = self.axis_pos(args, pos).unwrap_or(1);
+                let bn = self.typed.batch_norms.get(&span).cloned();
+                let (m, e) = bn.map(|b| (b.momentum, b.eps)).unwrap_or_else(|| ("0.1".into(), "1e-5".into()));
+                let switch = if self.fn_id.is_some_and(|f| self.has_rand(f)) { "training" } else { "False" };
+                let xs = x(self, 0);
+                let moved = if k == 1 { xs } else { format!("{xs}.movedim({k}, 1)") };
+                // Detached, as no gradient reaches a state: the update in
+                // place still writes the buffer, whose storage it shares.
+                let call = format!("F.batch_norm({moved}, {}.detach(), {}.detach(), {}, {}, training={switch}, momentum={m}, eps={e})", x(self, 3), x(self, 4), x(self, 1), x(self, 2));
+                if k == 1 { call } else { format!("{call}.movedim(1, {k})") }
+            }
+            "repeat" => {
+                let k = self.axis_pos(args, &pos[pos.len().min(1)..]).unwrap_or(-1);
+                let n = pos.first().map(|e| self.dim_src(e)).unwrap_or_else(|| "None".into());
+                format!("{}.repeat_interleave({n}, dim={k})", x(self, 1))
+            }
             other => {
                 self.error(span, format!("builtin `{other}` has no PyTorch export"));
                 "None".into()
             }
         }
     }
+}
+
+/// A dimension expression as Python, its variables named by `name`.
+/// Integer coefficients print as `4*D`; rational ones as `D // 12` (exact
+/// by construction); a strided window's floor (D222) as `((T + 1) // 2)`,
+/// Python's floor division.
+fn py_dim(e: &DimExpr, name: &dyn Fn(DimVar) -> String) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let terms = e.coeffs.iter().map(|(v, c)| (name(*v), c)).chain(e.floors.iter().map(|(f, c)| (format!("(({}) // {})", py_dim(&f.num, name), f.den), c)));
+    for (n, c) in terms {
+        let term = if c.is_integer() {
+            let k = c.numer();
+            if *c == rat(1) { n } else { format!("{k}*{n}") }
+        } else if *c.numer() == 1.into() {
+            format!("{n} // {}", c.denom())
+        } else {
+            format!("{}*{n} // {}", c.numer(), c.denom())
+        };
+        parts.push(term);
+    }
+    if !e.constant.is_integer() {
+        parts.push(format!("({})", e.constant));
+    } else if e.constant != rat(0) {
+        parts.push(e.constant.numer().to_string());
+    }
+    if parts.is_empty() {
+        return "0".into();
+    }
+    parts.join(" + ")
 }
 
 fn lit_py(l: &Lit) -> String {
@@ -1268,5 +1415,35 @@ fn collect_product<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
             collect_product(rhs, out);
         }
         e => out.push(e),
+    }
+}
+
+/// The functions that take the `training` switch (D224): those `uses
+/// Rand`, and those whose body calls `batch_norm` or a function of the set.
+pub fn training_fns(elab: &ElabProgram, typed: &TypedProgram) -> std::collections::HashSet<FnId> {
+    let mut set: std::collections::HashSet<FnId> = (0..elab.fns.len()).map(|i| FnId(i as u32)).filter(|f| elab.function(*f).effects.iter().any(|e| e == "Rand")).collect();
+    let calls: Vec<Vec<Callee>> = elab
+        .fns
+        .iter()
+        .map(|f| {
+            let mut spans = Vec::new();
+            walk_names(&f.body, &mut |_| {}, &mut |s| spans.push(s));
+            spans.into_iter().filter_map(|s| typed.callees.get(&s).cloned()).collect()
+        })
+        .collect();
+    loop {
+        let before = set.len();
+        for (i, cs) in calls.iter().enumerate() {
+            if cs.iter().any(|c| match c {
+                Callee::Builtin(n) => n == "batch_norm",
+                Callee::Fn { id, .. } => set.contains(id),
+                _ => false,
+            }) {
+                set.insert(FnId(i as u32));
+            }
+        }
+        if set.len() == before {
+            return set;
+        }
     }
 }

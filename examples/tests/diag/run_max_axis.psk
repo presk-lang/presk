@@ -1,0 +1,8 @@
+-- E7003: a max over an axis of length 0 (plan 0.19.0 step 2, D223): it
+-- has no element to give, as `mean` over such an axis has none to average,
+-- so the entry is refused at the dimensions where the axis is empty.
+--   presk run examples/tests/diag/run_max_axis.psk --entry top --dim B=2 --dim T=0
+dim B
+dim T
+
+fn top(x : ℝ[batch: B, t: T]) -> ℝ[batch: B] = max(axis t, x)

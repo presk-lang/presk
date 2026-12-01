@@ -86,7 +86,7 @@ pub fn listing(l: &Listing, f: Format, sel: &Select, main: &str, standalone: boo
         let mut body = String::new();
         for item in &u.items {
             match item {
-                Item::Module { head, params, fns, .. } => {
+                Item::Module { head, params, states, fns, .. } => {
                     let name = match head {
                         M::Braced(h, _) => h.render(Format::Unicode),
                         h => h.render(Format::Unicode),
@@ -104,12 +104,18 @@ pub fn listing(l: &Listing, f: Format, sel: &Select, main: &str, standalone: boo
                             if !params.is_empty() {
                                 body.push_str(&format!(" Its parameters and modules: {}.", join(params, f)));
                             }
+                            if !states.is_empty() {
+                                body.push_str(&format!(" Its states, which no gradient reaches: {}.", join(states, f)));
+                            }
                             body.push('\n');
                         }
                         Format::Unicode => {
                             body.push_str(&format!("\nmodule {}\n", head.render(f)));
                             if !params.is_empty() {
                                 body.push_str(&format!("  parameters  {}\n", join(params, f)));
+                            }
+                            if !states.is_empty() {
+                                body.push_str(&format!("  states      {}\n", join(states, f)));
                             }
                         }
                     }

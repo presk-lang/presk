@@ -25,3 +25,4 @@ libm = "0.2"
 insta.workspace = true
 rug.workspace = true
 presk-train.workspace = true
+presk-data.workspace = true

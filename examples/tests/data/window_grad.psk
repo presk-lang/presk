@@ -1,0 +1,51 @@
+-- `window` (plan 0.19.0 step 1, D222): one-dimensional convolutions, a
+-- stride of 2 with a symmetric padding (Whisper's second convolution) and a
+-- dilation of 2, then a depthwise two-dimensional one, a stride of 2 with
+-- TensorFlow's asymmetric padding `(0, 1)` on one axis and a dilation of 2
+-- on the other. Every window reads a value the parameters reach, so the
+-- gradient goes through each window's adjoint, the overlap-add. AD against
+-- central finite differences (presk-interp/tests/run.rs); every executor's
+-- bits (presk-cranelift/tests/native.rs, `make c-conformance`); the PyTorch
+-- export's conformance (presk-cli/tests/export.rs).
+dim B
+
+module Seq {
+  param k1 : ℝ[out: 3, ch: 2, kt: 3]   init = normal(std = 1.0)
+  param k2 : ℝ[ch2: 2, out: 3, ku: 2]  init = normal(std = 1.0)
+
+  -- Kernel 3, stride 2, padded (1, 1): ⌊(9 + 2 − 2 − 1)/2⌋ + 1 = 5
+  -- positions; then kernel 2 at dilation 2 padded (1, 1): 5 again.
+  fn apply(x : ℝ[batch: B, ch: 2, t: 9]) -> ℝ[batch: B, ch2: 2, t: 5] =
+    let p = window(axis t, kt: 3, stride = 2, pad = (1, 1), x)
+    let h = tanh(ein[batch, out, t](p * k1))
+    let q = window(axis t, ku: 2, dilation = 2, pad = (1, 1), h)
+    ein[batch, ch2, t](q * k2)
+}
+
+module Image {
+  param s : ℝ[ch: 2]                init = normal(std = 1.0)
+  param d : ℝ[ch: 2, kh: 3, kw: 2]  init = normal(std = 1.0)
+
+  -- Depthwise, 3 × 2: along h stride 2 padded (0, 1), ⌊(7 + 1 − 2 − 1)/2⌋
+  -- + 1 = 3 positions; along w dilation 2 padded (1, 0), 5.
+  fn apply(y : ℝ[batch: B, ch: 2, h: 7, w: 6]) -> ℝ[batch: B, ch: 2, h: 3, w: 5] =
+    let z = ein[batch, ch, h, w](y * s)
+    let p = window(axis w, kw: 2, dilation = 2, pad = (1, 0), window(axis h, kh: 3, stride = 2, pad = (0, 1), z))
+    ein[batch, ch, h, w](p * d)
+}
+
+module Net {
+  use seq : Seq
+  use image : Image
+
+  fn apply(x : ℝ[batch: B, ch: 2, t: 9], y : ℝ[batch: B, ch: 2, h: 7, w: 6]) -> ℝ[] =
+    let a = seq.apply(x)
+    let b = image.apply(y)
+    mean(a * a) + mean(b * b)
+}
+
+fn loss(θ : params Net, x : ℝ[batch: B, ch: 2, t: 9], y : ℝ[batch: B, ch: 2, h: 7, w: 6]) -> ℝ[] =
+  Net.apply(θ, x, y)
+
+fn loss_grad(θ : params Net, x : ℝ[batch: B, ch: 2, t: 9], y : ℝ[batch: B, ch: 2, h: 7, w: 6]) -> params Net =
+  grad(λ θ. loss(θ, x, y))(θ)

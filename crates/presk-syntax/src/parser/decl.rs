@@ -163,9 +163,12 @@ impl Parser {
             match self.peek_kind() {
                 TokKind::Op(Op::RBrace) => return Ok(members),
                 TokKind::Eof => return Err(self.unexpected("`}` closing the module")),
-                TokKind::Kw(Kw::Param) => {
+                // `state` is a word at the start of a member, as `model` is
+                // at the start of a declaration: `state run_mean : ℝ[C]`.
+                k @ (TokKind::Kw(Kw::Param) | TokKind::Ident(_)) if matches!(&k, TokKind::Kw(_)) || matches!(&k, TokKind::Ident(s) if s == "state") => {
+                    let state = !matches!(k, TokKind::Kw(Kw::Param));
                     self.bump();
-                    let names = self.ident_list("a parameter name")?;
+                    let names = self.ident_list(if state { "a state name" } else { "a parameter name" })?;
                     self.expect_op(Op::Colon)?;
                     let ty = self.ty()?;
                     let init = if self.eat_kw(Kw::Init).is_some() {
@@ -175,7 +178,7 @@ impl Parser {
                         None
                     };
                     self.end_of_line()?;
-                    members.push(Member::Param { names, ty, init, span: start.to(self.prev_span()) });
+                    members.push(Member::Param { names, ty, init, state, span: start.to(self.prev_span()) });
                 }
                 TokKind::Kw(Kw::Use) => {
                     self.bump();
@@ -186,7 +189,14 @@ impl Parser {
                     members.push(Member::Use { names, module, span: start.to(self.prev_span()) });
                 }
                 TokKind::Kw(Kw::Fn) => members.push(Member::Fn(self.fn_decl()?)),
-                _ => return Err(self.unexpected("`param`, `use`, `fn` or `}`")),
+                TokKind::Kw(Kw::Static) => {
+                    self.bump();
+                    self.expect_kw(Kw::Assert)?;
+                    let cond = self.expr()?;
+                    self.end_of_line()?;
+                    members.push(Member::Assert { cond, span: start.to(self.prev_span()) });
+                }
+                _ => return Err(self.unexpected("`param`, `state`, `use`, `fn`, `static assert` or `}`")),
             }
         }
     }

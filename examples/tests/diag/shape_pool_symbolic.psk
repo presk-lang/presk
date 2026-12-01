@@ -1,0 +1,7 @@
+-- E2018 at a dimension (plan 0.19.0 step 2, D223): padded by 3 after the
+-- axis, the pool's last position, at 2·⌊T/2⌋, starts past the axis when `T`
+-- is even, and the facts do not exclude it.
+dim T
+static assert T >= 3
+
+fn f(x : ℝ[t: T]) -> ℝ[] = sum(max_pool(axis t, k: 3, stride = 2, pad = (0, 3), x))

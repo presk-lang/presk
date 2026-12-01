@@ -1,0 +1,14 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_window_axis.psk
+---
+[E2003] Error: the window's new axis `c` is already an axis of the tensor
+   ,-[ examples/tests/diag/shape_window_axis.psk:3:53 ]
+   |
+ 3 | fn f(x : ℝ[c: 2, t: 4]) -> ℝ[] = sum(window(axis t, c: 2, x))
+   |                                                     ^^|^  
+   |                                                       `--- the tensor has shape `[c: 2, t: 4]`
+   | 
+   | Help: name the window's axis apart from the tensor's
+---'

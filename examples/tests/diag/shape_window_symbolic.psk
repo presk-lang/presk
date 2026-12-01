@@ -1,0 +1,7 @@
+-- E2017: a window over a symbolic axis whose position no fact entails (plan
+-- 0.19.0 step 1, D222). The window spans 5 positions of an axis of length
+-- `T`, padded by 1 on each side: it has a position when `T ≥ 3`, which the
+-- help says to assert.
+dim T
+
+fn smooth(x : ℝ[t: T]) -> ℝ[t: T - 2, k: 5] = window(axis t, k: 5, pad = (1, 1), x)

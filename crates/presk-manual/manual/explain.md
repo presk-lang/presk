@@ -68,7 +68,7 @@ paying for the exact reference again.
 | | The parameters | the table above's values, the compiler's version, the artifacts and their provenance |
 | 0 | Summary | the outcome, each figure labelled a *fact*, a *decision*, a *parameter*, a *bound*, an *estimate* or a *measurement* |
 | 1 | The source | the entry's file and its imports, numbered; the diagnostics |
-| 2 | Elaboration | `presk dump --stage elab`; the static assertions and how each was decided; the types, regularity and effects of `presk check --summary`; the entry's parameters and their sizes |
+| 2 | Elaboration | `presk dump --stage elab`; the static assertions and how each was decided; the types, regularity and effects of `presk check --summary`; the entry's parameters and their sizes, each a parameter or a module's state (since 0.19.0 step 3) |
 | 3 | PSK-Core | the functions the entry reaches, and how a site is named |
 | 4 | Differentiation | the derivatives the entry reaches; the precision analysis's own reverse sweep, in `listings/` |
 | 5 | The e-graph optimizer | under `--opt`, its report, and each function the entry reaches that it rewrote, before and after |

@@ -165,7 +165,7 @@ fn reads_outside(stmts: &[Stmt], inner: &[Stmt], out: &mut HashSet<usize>) {
                 out.insert(*s);
             }
             Expr::Load(_, ix) | Expr::LoadI(_, ix) | Expr::VLoad(_, ix) => ix.iter().for_each(|x| expr(x, out)),
-            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::VBin(_, x, y) => {
+            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::ICmp(_, x, y) | Expr::VBin(_, x, y) => {
                 expr(x, out);
                 expr(y, out);
             }
@@ -246,7 +246,7 @@ impl Lanes<'_> {
             Expr::Iv(u) => *u == self.v,
             Expr::Sv(s) => self.map.contains_key(s),
             Expr::Load(_, ix) | Expr::LoadI(_, ix) => ix.iter().any(|x| self.dep(x)),
-            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) => self.dep(x) || self.dep(y),
+            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::ICmp(_, x, y) => self.dep(x) || self.dep(y),
             Expr::Un(_, x) | Expr::ToF(x) | Expr::ToI(x) => self.dep(x),
             Expr::Select(c, x, y) => self.dep(c) || self.dep(x) || self.dep(y),
             Expr::F(_) | Expr::I(_) | Expr::Si(_) => false,
@@ -295,7 +295,7 @@ impl Lanes<'_> {
         match e {
             Expr::Load(b, ix) if *b == self.k.out_buf() => self.store_ix.as_ref() != Some(ix) || ix.iter().any(|x| self.reads_out_elsewhere(x)),
             Expr::Load(_, ix) | Expr::LoadI(_, ix) | Expr::VLoad(_, ix) => ix.iter().any(|x| self.reads_out_elsewhere(x)),
-            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::VBin(_, x, y) => self.reads_out_elsewhere(x) || self.reads_out_elsewhere(y),
+            Expr::Bin(_, x, y) | Expr::Cmp(_, x, y) | Expr::ICmp(_, x, y) | Expr::VBin(_, x, y) => self.reads_out_elsewhere(x) || self.reads_out_elsewhere(y),
             Expr::Un(_, x) | Expr::ToF(x) | Expr::ToI(x) | Expr::VSplat(x) => self.reads_out_elsewhere(x),
             Expr::Select(c, x, y) => self.reads_out_elsewhere(c) || self.reads_out_elsewhere(x) || self.reads_out_elsewhere(y),
             Expr::F(_) | Expr::I(_) | Expr::Iv(_) | Expr::Sv(_) | Expr::Si(_) | Expr::Vv(_) => false,
@@ -347,6 +347,7 @@ impl Lanes<'_> {
             Expr::LoadI(b, ix) => Expr::LoadI(*b, self.scaled_ix(ix)),
             Expr::Bin(op, x, y) => Expr::Bin(*op, Box::new(self.scaled(x)), Box::new(self.scaled(y))),
             Expr::Cmp(op, x, y) => Expr::Cmp(*op, Box::new(self.scaled(x)), Box::new(self.scaled(y))),
+            Expr::ICmp(op, x, y) => Expr::ICmp(*op, Box::new(self.scaled(x)), Box::new(self.scaled(y))),
             Expr::Un(op, x) => Expr::Un(*op, Box::new(self.scaled(x))),
             Expr::ToF(x) => Expr::ToF(Box::new(self.scaled(x))),
             Expr::ToI(x) => Expr::ToI(Box::new(self.scaled(x))),

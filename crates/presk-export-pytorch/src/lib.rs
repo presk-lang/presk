@@ -19,7 +19,8 @@ use presk_types::elab::ElabProgram;
 pub use conformance::{ConformanceData, OptimizerConformance, TrainConformance, test_file};
 pub use graph::graph_driver;
 pub use serve::{ServeSpec, layout_py, serve_files};
-pub use train::{Schedule, TrainSpec, schedule_py, train_files};
+pub use py::training_fns;
+pub use train::{Schedule, SgdSpec, TrainSpec, schedule_py, train_files};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackMode {

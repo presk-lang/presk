@@ -271,6 +271,24 @@ impl Checker<'_> {
                         self.calls.extend(self.fn_id.map(|caller| (caller, fid, span)));
                         return self.call_fn(fid, None, targs, span);
                     }
+                    if name == "window" {
+                        self.typed.callees.insert(span, Callee::Builtin(name.to_string()));
+                        return self.window(args, span, env);
+                    }
+                    // Their dimensions are read as dimensions (D223).
+                    if name == "max_pool" {
+                        self.typed.callees.insert(span, Callee::Builtin(name.to_string()));
+                        return self.max_pool(args, span, env);
+                    }
+                    if name == "repeat" {
+                        self.typed.callees.insert(span, Callee::Builtin(name.to_string()));
+                        return self.repeat(args, span, env);
+                    }
+                    // Its statistics are named as the module's states (D224).
+                    if name == "batch_norm" {
+                        self.typed.callees.insert(span, Callee::Builtin(name.to_string()));
+                        return self.batch_norm(args, span, env);
+                    }
                     let targs = self.args(args, env)?;
                     if let Some(r) = self.builtin(name, &targs, span, env) {
                         self.typed.callees.insert(span, Callee::Builtin(name.to_string()));
@@ -599,11 +617,16 @@ impl Checker<'_> {
         // Relabeling rule (spec question 4): an axis name shared by two
         // operands, with exactly one dangling axis of the same length
         // (in the output but in no operand, or in one operand but not in the
-        // output), is renamed in the right operand.
+        // output), is renamed in the right operand. The length is that of
+        // the axis renamed, the right operand's (plan 0.19.0 step 3, D224:
+        // until then the left one's, which accepted the same programs where
+        // both lengths are one, and refused a convolution's kernel on the
+        // left, `ein[batch, ch, h, w](k * p)` with `k : ℝ[ch: O, ch2: I, …]`
+        // and the windows `p` of `I` channels named `ch`).
         if operands.len() == 2 {
             let shared: Vec<String> = operands[0].1.iter().filter_map(|a| a.name.clone()).filter(|n| operands[1].1.iter().any(|b| b.name.as_deref() == Some(n))).collect();
             for n in shared {
-                let len = operands[0].1.iter().find(|a| a.name.as_deref() == Some(&n)).unwrap().len.clone();
+                let len = operands[1].1.iter().find(|a| a.name.as_deref() == Some(&n)).unwrap().len.clone();
                 let in_ops = |name: &str, ops: &Vec<(Span, Vec<Axis>)>| ops.iter().filter(|(_, ax)| ax.iter().any(|a| a.name.as_deref() == Some(name))).count();
                 // Candidates are the copies of `n`: names `n<digits>` (`seq` → `seq2`)
                 // that are either in the output and in no operand, or in one

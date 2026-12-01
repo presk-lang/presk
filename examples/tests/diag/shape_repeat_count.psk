@@ -1,0 +1,5 @@
+-- E1007: the count of `repeat` is a dimension (plan 0.19.0 step 2, D223);
+-- it must be a positive constant, as a window's stride is.
+dim N
+
+fn f(x : ℝ[t: 4]) -> ℝ[] = sum(repeat(axis t, N, x))

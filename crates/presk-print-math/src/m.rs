@@ -41,6 +41,8 @@ pub enum F {
     Cos,
     Sqrt,
     Abs,
+    /// `⌊x⌋`: a strided window's length (D222).
+    Floor,
 }
 
 /// A relation between two sides.
@@ -212,7 +214,7 @@ impl M {
                 }
             }
             M::Pow(..) => 95,
-            M::Fun(F::Sqrt | F::Abs, _) => 100,
+            M::Fun(F::Sqrt | F::Abs | F::Floor, _) => 100,
             M::Fun(..) => 90,
             M::Neg(_) => 85,
             M::Bin(B::Add | B::Sub, ..) => 50,
@@ -347,6 +349,13 @@ impl M {
                     format!("|{}|", x.go(f, 0))
                 }
             }
+            M::Fun(F::Floor, x) => {
+                if latex {
+                    format!("\\lfloor {} \\rfloor", x.go(f, 0))
+                } else {
+                    format!("⌊{}⌋", x.go(f, 0))
+                }
+            }
             M::Fun(g, x) => {
                 let name = match g {
                     F::Exp => "exp",
@@ -354,7 +363,7 @@ impl M {
                     F::Tanh => "tanh",
                     F::Sin => "sin",
                     F::Cos => "cos",
-                    F::Sqrt | F::Abs => unreachable!("written above"),
+                    F::Sqrt | F::Abs | F::Floor => unreachable!("written above"),
                 };
                 let head = if latex { format!("\\{name}") } else { name.to_string() };
                 if matches!(**x, M::Name(_) | M::Num(_)) && x.prec(f) >= 100 {

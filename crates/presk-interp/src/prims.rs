@@ -463,6 +463,83 @@ impl<R: Real> Interp<'_, R> {
                 }
                 Ok(Value::Real(out))
             }
+            // A window is a view (D222): every element of the result is an
+            // element of `x` or zero; a mask's window is `false`, 0, in the
+            // padding (D223, question 88).
+            PrimOp::Window(w) => {
+                let g = self.window_geometry(w, dims)?;
+                match a(0)? {
+                    Value::Idx { bound, t } => Ok(Value::Idx { bound: *bound, t: window_tensor(t, w, &g, 0)? }),
+                    x => {
+                        let x = self.tensor(x, &name)?;
+                        Ok(Value::Real(window_tensor(x, w, &g, self.real(0))?))
+                    }
+                }
+            }
+            // A max or a min over an axis (D223): the elementwise operation
+            // folded along the axis in its order, so that the later position
+            // gives the value at a tie; with a mask, over the positions it
+            // allows, a row it empties stopping the run as `softmax`'s does.
+            PrimOp::MaxAxis { axis } | PrimOp::MinAxis { axis } | PrimOp::MaxIndicator { axis } | PrimOp::MinIndicator { axis } => {
+                let t = self.tensor(a(0)?, &name)?;
+                let p = t.axis_pos(axis).ok_or_else(|| crate::eval::RunError { code: None, message: format!("{name}: no axis `{axis}` in {}", show_axes(&t.axes)), span: None })?;
+                let mask = match args.get(1) {
+                    None => None,
+                    Some(Value::Idx { t: m, .. }) => Some(broadcast_to(m, &t.axes).ok_or_else(|| crate::eval::RunError { code: None, message: format!("{name}: the mask {} does not broadcast into {}", show_axes(&m.axes), show_axes(&t.axes)), span: None })?),
+                    Some(m) => return err(format!("{name}: the mask is a {}", m.kind())),
+                };
+                let max = matches!(op, PrimOp::MaxAxis { .. } | PrimOp::MaxIndicator { .. });
+                let picks = extremum_positions(t, p, mask.as_ref(), max).map_err(|row| crate::eval::RunError { code: None, message: format!("{}: the mask allows no position of a row along `{axis}`{row}", if max { "max" } else { "min" }), span: None })?;
+                if matches!(op, PrimOp::MaxAxis { .. } | PrimOp::MinAxis { .. }) {
+                    let mut axes = t.axes.clone();
+                    axes.remove(p);
+                    Ok(Value::Real(Tensor { axes, data: picks.iter().map(|&o| t.data[o].clone()).collect() }))
+                } else {
+                    let mut out = self.zeros_like_tensor(t);
+                    let od: &mut [R] = &mut out.data;
+                    for &o in &picks {
+                        od[o] = self.real(1);
+                    }
+                    Ok(Value::Real(out))
+                }
+            }
+            // `repeat` (D223): element `j` of the axis is `x[a: ⌊j / n⌋]`.
+            PrimOp::Repeat { axis, n } => {
+                let t = self.tensor(a(0)?, &name)?;
+                let p = t.axis_pos(axis).ok_or_else(|| crate::eval::RunError { code: None, message: format!("{name}: no axis `{axis}` in {}", show_axes(&t.axes)), span: None })?;
+                let mut axes = t.axes.clone();
+                axes[p].len *= *n as usize;
+                let strides = t.strides();
+                let data = Indices::new(axes.iter().map(|x| x.len).collect())
+                    .map(|idx| {
+                        let off: usize = idx.iter().enumerate().map(|(q, i)| if q == p { i / *n as usize } else { *i } * strides[q]).sum();
+                        t.data[off].clone()
+                    })
+                    .collect();
+                Ok(Value::Real(Tensor { axes, data }))
+            }
+            // Its adjoint adds each element of the cotangent into the
+            // position it was read from, the cotangent's elements taken in
+            // their row-major order, each addition rounded.
+            PrimOp::WindowVjp(w) => {
+                let g = self.window_geometry(w, dims)?;
+                let (tmpl, ct) = (self.tensor(a(0)?, &name)?, self.tensor(a(1)?, &name)?);
+                let p = tmpl.axis_pos(&w.axis).ok_or_else(|| crate::eval::RunError { code: None, message: format!("window_vjp: no axis `{}` in {}", w.axis, show_axes(&tmpl.axes)), span: None })?;
+                let n = tmpl.axes[p].len;
+                let out_len = g.len(n)?;
+                if ct.axes.len() != tmpl.axes.len() + 1 || ct.axes[p].len != out_len || ct.axes[p + 1].len != g.k {
+                    return err(format!("{name}: a cotangent of {} into {}", show_axes(&ct.axes), show_axes(&tmpl.axes)));
+                }
+                let mut out = self.zeros_like_tensor(tmpl);
+                let od: &mut [R] = &mut out.data;
+                let strides = tmpl.strides();
+                for (flat, idx) in ct.indices().enumerate() {
+                    let Some(src) = g.source(idx[p], idx[p + 1], n) else { continue };
+                    let off: usize = idx.iter().enumerate().filter(|(q, _)| *q != p + 1).map(|(q, x)| if q == p { src * strides[q] } else { x * strides[if q > p { q - 1 } else { q }] }).sum();
+                    od[off] = od[off].add(&ct.data[flat]);
+                }
+                Ok(Value::Real(out))
+            }
             PrimOp::Concat { axis } => {
                 let (x, y) = (self.tensor(a(0)?, &name)?, self.tensor(a(1)?, &name)?);
                 let (Some(p), Some(q)) = (x.axis_pos(axis), y.axis_pos(axis)) else {
@@ -565,6 +642,13 @@ impl<R: Real> Interp<'_, R> {
                     }
                 }
                 Ok(Value::Idx { bound: 2, t: Tensor { axes: vec![Axis { name: Some(axis.clone()), len: n }, Axis { name: Some(format!("{axis}2")), len: n }], data: data.into() } })
+            }
+            // A mask of `true` (D223): the positions a pool's window can read
+            // before it is padded.
+            PrimOp::Ones { ty: Ty::Truth(s) } => {
+                let axes = self.axes_of(s, dims)?;
+                let n: usize = axes.iter().map(|x| x.len).product();
+                Ok(Value::Idx { bound: 2, t: Tensor { axes, data: vec![1i64; n].into() } })
             }
             PrimOp::Zeros { ty } | PrimOp::Ones { ty } => {
                 let axes = self.axes_of(shape_of(ty)?, dims)?;
@@ -1178,8 +1262,101 @@ fn _rng_use(r: &mut rand_chacha::ChaCha20Rng) -> u64 {
     r.next_u64()
 }
 
+/// For every row of `t` along axis `p`, in the row-major order of the other
+/// axes, the offset of the element that the elementwise `max` (`min` when
+/// `max` is false) folded along the row gives, over the positions `mask`
+/// allows (D223): `acc = max(acc, x_k)`, the second operand at a tie, so the
+/// last of equal maxima. `Err` names the first row the mask empties.
+fn extremum_positions<R: Real>(t: &Tensor<R>, p: usize, mask: Option<&Tensor<i64>>, max: bool) -> std::result::Result<Vec<usize>, String> {
+    let n = t.axes[p].len;
+    let strides = t.strides();
+    let mut outer: Vec<usize> = t.dims();
+    outer.remove(p);
+    let keeps = if max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+    let mut out = Vec::new();
+    for idx in Indices::new(outer) {
+        let mut best: Option<usize> = None;
+        for i in 0..n {
+            let mut full = idx.clone();
+            full.insert(p, i);
+            let o: usize = full.iter().zip(&strides).map(|(x, s)| x * s).sum();
+            if mask.is_some_and(|m| m.data[o] == 0) {
+                continue;
+            }
+            best = Some(match best {
+                Some(b) if t.data[b].cmp(&t.data[o]) == keeps => b,
+                _ => o,
+            });
+        }
+        match best {
+            Some(b) => out.push(b),
+            None => return Err(if idx.is_empty() { String::new() } else { format!(" (at {idx:?} of the other axes)") }),
+        }
+    }
+    Ok(out)
+}
+
 /// `t[axis: lo..hi]`: the elements `lo` to `hi − 1` of the axis, which the
 /// result keeps at the length `hi − lo`.
+/// A window's numbers at the dimensions: its length, stride, dilation and
+/// padding (D222).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowGeometry {
+    pub k: usize,
+    pub stride: usize,
+    pub dilation: usize,
+    pub pad: (usize, usize),
+}
+
+impl WindowGeometry {
+    /// The output length from the input length `n`, `None`'s error when the
+    /// window has no position.
+    pub fn len(&self, n: usize) -> Result<usize> {
+        let span = (n + self.pad.0 + self.pad.1) as i64 - (self.dilation * (self.k - 1)) as i64 - 1;
+        if span < 0 {
+            return err(format!("the window of {} at dilation {} has no position in an axis of {n} padded by ({}, {})", self.k, self.dilation, self.pad.0, self.pad.1));
+        }
+        Ok(span as usize / self.stride + 1)
+    }
+
+    /// The input position `s·i + d·k − p0` that element `(i, k)` reads, or
+    /// `None` in the padding.
+    pub fn source(&self, i: usize, k: usize, n: usize) -> Option<usize> {
+        let j = (self.stride * i + self.dilation * k) as i64 - self.pad.0 as i64;
+        (0..n as i64).contains(&j).then_some(j as usize)
+    }
+}
+
+impl<R: Real> Interp<'_, R> {
+    pub(crate) fn window_geometry(&self, w: &presk_core::ir::Window, dims: &Dims) -> Result<WindowGeometry> {
+        Ok(WindowGeometry { k: self.dim(&w.k, dims)? as usize, stride: w.stride as usize, dilation: w.dilation as usize, pad: (self.dim(&w.pad.0, dims)? as usize, self.dim(&w.pad.1, dims)? as usize) })
+    }
+}
+
+/// `window`'s result on a tensor (D222): the axis at its window length, the
+/// new axis after it, a padded position `zero`.
+pub(crate) fn window_tensor<T: Clone>(t: &Tensor<T>, w: &presk_core::ir::Window, g: &WindowGeometry, zero: T) -> Result<Tensor<T>> {
+    let Some(p) = t.axis_pos(&w.axis) else {
+        return err(format!("window: no axis `{}` in {}", w.axis, show_axes(&t.axes)));
+    };
+    let n = t.axes[p].len;
+    let mut axes = t.axes.clone();
+    axes[p].len = g.len(n)?;
+    axes.insert(p + 1, Axis { name: Some(w.off.clone()), len: g.k });
+    let strides = t.strides();
+    let mut data = Vec::with_capacity(axes.iter().map(|a| a.len).product());
+    for idx in Indices::new(axes.iter().map(|a| a.len).collect()) {
+        match g.source(idx[p], idx[p + 1], n) {
+            Some(src) => {
+                let off: usize = idx.iter().enumerate().filter(|(q, _)| *q != p + 1).map(|(q, i)| if q == p { src * strides[q] } else { i * strides[if q > p { q - 1 } else { q }] }).sum();
+                data.push(t.data[off].clone());
+            }
+            None => data.push(zero.clone()),
+        }
+    }
+    Ok(Tensor { axes, data: data.into() })
+}
+
 fn slice_tensor<T: Clone>(t: &Tensor<T>, axis: &str, lo: usize, hi: usize) -> Result<Tensor<T>> {
     let Some(p) = t.axis_pos(axis) else {
         return err(format!("slice: no axis `{axis}` in {}", show_axes(&t.axes)));

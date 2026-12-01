@@ -1,0 +1,344 @@
+-- yolo11.psk — YOLO11-L, the core benchmarks' detection model (plan 0.19.0
+-- step 5, D226): the network of Ultralytics' `yolo11l.pt`, the model
+-- MLPerf's `yolo_loadgen.py` loads, at the scale `l` of `yolo11.yaml`
+-- (depth 1, width 1, at most 512 channels, every C3k2 with C3k blocks).
+--
+-- The layers of the checkpoint's modules, in their order: two 3 × 3
+-- convolutions at stride 2, then C3k2 blocks and 3 × 3 convolutions at
+-- stride 2 down to 1/32 of the image; SPPF (three 5 × 5 max pools in a
+-- row, concatenated) and C2PSA (two blocks of attention over the
+-- positions of the smallest map, 4 heads); the neck, upsampled by 2 and
+-- concatenated twice, then down again; and the head on the three scales
+-- 1/8, 1/16 and 1/32, a box branch of 4 × 16 bins and a class branch of
+-- depthwise and 1 × 1 convolutions to 80 scores. Every "Conv" of the
+-- checkpoint is a convolution without bias, a BatchNorm whose running
+-- statistics are the module's states, and a SiLU, but for the eight of
+-- the attention blocks, which have no activation. The modules decide,
+-- not Ultralytics' source: SPPF's first convolution has its SiLU in the
+-- checkpoint, whose source at 8.4 makes without.
+--
+-- `Yolo11.apply` gives the head's raw outputs, the three scales' 144
+-- channels (64 box bins, then 80 class scores) laid end to end along the
+-- axis `a` of the 21·HN·WN anchors, row by row within a scale, as
+-- Ultralytics' `forward_head` lays them. `detect` decodes them as its
+-- Detect head does: the softmax over each side's 16 bins and its
+-- expectation (DFL), the box around the anchor at the cell's centre
+-- (`positions` + 0.5, the anchor grid as constants of the program), its
+-- centre and size times the scale's stride, and the sigmoid of the
+-- class scores: `[batch, ch: 84, a]`, what the non-maximum suppression
+-- reads, on the host.
+--
+-- The image is `32·HN × 32·WN`, RGB in [0, 1], letterboxed as
+-- Ultralytics' predictor does (the longer side to 640, the shorter
+-- padded to a multiple of 32): `HN` and `WN` are constants set per
+-- image shape (`--const HN=15`), so that every length is a number and
+-- the maps can be flattened. Every leaf is in the checkpoint's own
+-- layout, a convolution's kernel `[out, in, kh, kw]`, a depthwise one
+-- `[ch, 1, kh, kw]`, so `experiments/vision/torch_to_pskd.py` writes its
+-- tensors with no permutation. The initializers are not Ultralytics':
+-- its weights (AGPL-3.0) are read by the converter, never copied here.
+dim B
+const HN : nat = 20   -- the image's height over 32 (640 / 32)
+const WN : nat = 20   -- its width over 32
+
+fn silu(x : ℝ[...]) -> ℝ[...] = x * sigmoid(x)
+
+-- BatchNorm at inference, as `nn.BatchNorm2d(eps = 0.001, momentum = 0.03)`.
+module Norm{C H W : dim} {
+  param weight : ℝ[ch: C] init = ones
+  param bias   : ℝ[ch: C] init = zeros
+  state mean   : ℝ[ch: C] init = zeros
+  state var    : ℝ[ch: C] init = ones
+
+  fn apply(x : ℝ[batch: B, ch: C, h: H, w: W]) -> ℝ[batch: B, ch: C, h: H, w: W] =
+    batch_norm(axis ch, x, weight, bias, mean, var, momentum = 0.03, eps = 0.001)
+}
+
+-- A 1 × 1 "Conv": `I` channels to `O`, BatchNorm, SiLU.
+module Conv1{I O H W : dim} {
+  param k : ℝ[ch: O, ch2: I, kh: 1, kw: 1] init = normal(std = 0.02)
+  use bn : Norm{O, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: H, w: W]) -> ℝ[batch: B, ch: O, h: H, w: W] =
+    silu(bn.apply(ein[batch, ch, h, w](k * x)))
+}
+
+-- The same without its activation (`act=False`).
+module Conv1Lin{I O H W : dim} {
+  param k : ℝ[ch: O, ch2: I, kh: 1, kw: 1] init = normal(std = 0.02)
+  use bn : Norm{O, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: H, w: W]) -> ℝ[batch: B, ch: O, h: H, w: W] =
+    bn.apply(ein[batch, ch, h, w](k * x))
+}
+
+-- 3 × 3 at stride 1, padded (1, 1): the map keeps its size.
+module Conv3{I O H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  param k : ℝ[ch: O, ch2: I, kh: 3, kw: 3] init = normal(std = 0.02)
+  use bn : Norm{O, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: H, w: W]) -> ℝ[batch: B, ch: O, h: H, w: W] =
+    let p = window(axis w, kw: 3, pad = (1, 1), window(axis h, kh: 3, pad = (1, 1), x))
+    silu(bn.apply(ein[batch, ch, h, w](k * p)))
+}
+
+-- 3 × 3 at stride 2, padded (1, 1), from 2H × 2W to H × W.
+module Conv3Down{I O H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  param k : ℝ[ch: O, ch2: I, kh: 3, kw: 3] init = normal(std = 0.02)
+  use bn : Norm{O, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: 2 * H, w: 2 * W]) -> ℝ[batch: B, ch: O, h: H, w: W] =
+    let p = window(axis w, kw: 3, stride = 2, pad = (1, 1), window(axis h, kh: 3, stride = 2, pad = (1, 1), x))
+    silu(bn.apply(ein[batch, ch, h, w](k * p)))
+}
+
+-- A depthwise 3 × 3 (`DWConv`, groups = channels): the channel is kept.
+module Dw3{C H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  param k : ℝ[ch: C, g: 1, kh: 3, kw: 3] init = normal(std = 0.02)
+  use bn : Norm{C, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: C, h: H, w: W]) -> ℝ[batch: B, ch: C, h: H, w: W] =
+    let p = window(axis w, kw: 3, pad = (1, 1), window(axis h, kh: 3, pad = (1, 1), x))
+    silu(bn.apply(ein[batch, ch, h, w](k * p)))
+}
+
+-- The same without its activation: the attention's positional term `pe`.
+module Dw3Lin{C H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  param k : ℝ[ch: C, g: 1, kh: 3, kw: 3] init = normal(std = 0.02)
+  use bn : Norm{C, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: C, h: H, w: W]) -> ℝ[batch: B, ch: C, h: H, w: W] =
+    let p = window(axis w, kw: 3, pad = (1, 1), window(axis h, kh: 3, pad = (1, 1), x))
+    bn.apply(ein[batch, ch, h, w](k * p))
+}
+
+-- The head's last layers: a plain 1 × 1 `nn.Conv2d` with a bias.
+module Out{I O H W : dim} {
+  param k : ℝ[ch: O, ch2: I, kh: 1, kw: 1] init = normal(std = 0.02)
+  param b : ℝ[ch: O]
+
+  fn apply(x : ℝ[batch: B, ch: I, h: H, w: W]) -> ℝ[batch: B, ch: O, h: H, w: W] =
+    ein[batch, ch, h, w](k * x) + b
+}
+
+-- Two 3 × 3 "Conv"s and the residual sum (`Bottleneck`, e = 1).
+module Bottleneck{C H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  use cv1, cv2 : Conv3{C, C, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: C, h: H, w: W]) -> ℝ[batch: B, ch: C, h: H, w: W] =
+    x + cv2.apply(cv1.apply(x))
+}
+
+-- `C3k` of `C` channels, its hidden width `M`: two 1 × 1 branches, two
+-- bottlenecks on the first, concatenated and mixed by a 1 × 1.
+module C3k{C M H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  use cv1, cv2 : Conv1{C, M, H, W}
+  use m0, m1 : Bottleneck{M, H, W}
+  use cv3 : Conv1{M + M, C, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: C, h: H, w: W]) -> ℝ[batch: B, ch: C, h: H, w: W] =
+    cv3.apply(concat(axis ch, m1.apply(m0.apply(cv1.apply(x))), cv2.apply(x)))
+}
+
+-- `C3k2` from `I` channels to `O`, its halves `C` wide: a 1 × 1, its two
+-- halves, two C3k blocks in a row on the second, the four concatenated
+-- and mixed by a 1 × 1.
+module C3k2{I O C M H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  use cv1 : Conv1{I, C + C, H, W}
+  use m0, m1 : C3k{C, M, H, W}
+  use cv2 : Conv1{4 * C, O, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: H, w: W]) -> ℝ[batch: B, ch: O, h: H, w: W] =
+    let y = cv1.apply(x)
+    let y0 = y[ch: 0..C]
+    let y1 = y[ch: C..C + C]
+    let y2 = m0.apply(y1)
+    let y3 = m1.apply(y2)
+    cv2.apply(concat(axis ch, concat(axis ch, y0, y1), concat(axis ch, y2, y3)))
+}
+
+-- SPPF: a 1 × 1 to `M` channels, three 5 × 5 max pools in a row at
+-- stride 1 padded (2, 2), the four maps concatenated and mixed back to `C`.
+module Sppf{C M H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  use cv1 : Conv1{C, M, H, W}
+  use cv2 : Conv1{4 * M, C, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: C, h: H, w: W]) -> ℝ[batch: B, ch: C, h: H, w: W] =
+    let y0 = cv1.apply(x)
+    let y1 = max_pool(axis w, kw: 5, pad = (2, 2), max_pool(axis h, kh: 5, pad = (2, 2), y0))
+    let y2 = max_pool(axis w, kw: 5, pad = (2, 2), max_pool(axis h, kh: 5, pad = (2, 2), y1))
+    let y3 = max_pool(axis w, kw: 5, pad = (2, 2), max_pool(axis h, kh: 5, pad = (2, 2), y2))
+    cv2.apply(concat(axis ch, concat(axis ch, y0, y1), concat(axis ch, y2, y3)))
+}
+
+-- The smallest map's positions as one axis, and back.
+fn tokens(x : ℝ[batch: B, head: 4, part: 128, h: HN, w: WN]) -> ℝ[batch: B, head: 4, part: 128, n: HN * WN] =
+  merge(axis h, axis w, x)
+
+fn untokens(x : ℝ[batch: B, head: 4, part: 64, n: HN * WN]) -> ℝ[batch: B, ch: 256, h: HN, w: WN] =
+  split(axis n, h: HN, w: WN, merge(axis head, axis part, x))
+
+-- `Attention(256, num_heads = 4, attn_ratio = 0.5)` at `HN × WN`: one
+-- 1 × 1 gives each head's query and key (32 channels) and value (64);
+-- the scores over the positions, the query scaled by 32^−1/2 first; the
+-- values' depthwise 3 × 3 added as the positional term.
+module Attention {
+  use qkv : Conv1Lin{256, 512, HN, WN}
+  use proj : Conv1Lin{256, 256, HN, WN}
+  use pe : Dw3Lin{256, HN, WN}
+
+  fn apply(x : ℝ[batch: B, ch: 256, h: HN, w: WN]) -> ℝ[batch: B, ch: 256, h: HN, w: WN] =
+    let t = tokens(split(axis ch, head: 4, part: 128, qkv.apply(x)))
+    let q = t[part: 0..32] * real(0.1767766952966369)
+    let k = t[part: 32..64]
+    let v = t[part: 64..128]
+    let a = softmax(axis n2, ein[batch, head, n, n2](q * k))
+    proj.apply(untokens(ein[batch, head, part, n](a * v)) + pe.apply(untokens(v)))
+}
+
+-- `PSABlock`: attention and a two-layer 1 × 1 feed-forward, each with
+-- its residual sum.
+module PsaBlock {
+  use attn : Attention
+  use ffn0 : Conv1{256, 512, HN, WN}
+  use ffn1 : Conv1Lin{512, 256, HN, WN}
+
+  fn apply(x : ℝ[batch: B, ch: 256, h: HN, w: WN]) -> ℝ[batch: B, ch: 256, h: HN, w: WN] =
+    let y = x + attn.apply(x)
+    y + ffn1.apply(ffn0.apply(y))
+}
+
+-- `C2PSA` at the smallest map: a 1 × 1, its two halves, two blocks on the
+-- second, concatenated and mixed by a 1 × 1.
+module C2psa {
+  use cv1 : Conv1{512, 512, HN, WN}
+  use m0, m1 : PsaBlock
+  use cv2 : Conv1{512, 512, HN, WN}
+
+  fn apply(x : ℝ[batch: B, ch: 512, h: HN, w: WN]) -> ℝ[batch: B, ch: 512, h: HN, w: WN] =
+    let y = cv1.apply(x)
+    cv2.apply(concat(axis ch, y[ch: 0..256], m1.apply(m0.apply(y[ch: 256..512]))))
+}
+
+-- The head's box branch on `I` channels: two 3 × 3 "Conv"s and a 1 × 1 to
+-- the 4 × 16 bins.
+module Box{I H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  use c0 : Conv3{I, 64, H, W}
+  use c1 : Conv3{64, 64, H, W}
+  use out : Out{64, 64, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: H, w: W]) -> ℝ[batch: B, ch: 64, h: H, w: W] =
+    out.apply(c1.apply(c0.apply(x)))
+}
+
+-- Its class branch: depthwise 3 × 3 and 1 × 1, twice, and a 1 × 1 to the
+-- 80 scores.
+module Cls{I H W : dim} {
+  static assert H >= 1
+  static assert W >= 1
+  use dw0 : Dw3{I, H, W}
+  use pw0 : Conv1{I, 256, H, W}
+  use dw1 : Dw3{256, H, W}
+  use pw1 : Conv1{256, 256, H, W}
+  use out : Out{256, 80, H, W}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: H, w: W]) -> ℝ[batch: B, ch: 80, h: H, w: W] =
+    out.apply(pw1.apply(dw1.apply(pw0.apply(dw0.apply(x)))))
+}
+
+-- A scale's map as the anchor axis, row by row.
+fn flat3{C : dim}(x : ℝ[batch: B, ch: C, h: 4 * HN, w: 4 * WN]) -> ℝ[batch: B, ch: C, a: 16 * HN * WN] =
+  merge(axis h, axis w, x)
+
+fn flat4{C : dim}(x : ℝ[batch: B, ch: C, h: 2 * HN, w: 2 * WN]) -> ℝ[batch: B, ch: C, a: 4 * HN * WN] =
+  merge(axis h, axis w, x)
+
+fn flat5{C : dim}(x : ℝ[batch: B, ch: C, h: HN, w: WN]) -> ℝ[batch: B, ch: C, a: HN * WN] =
+  merge(axis h, axis w, x)
+
+-- Upsampling by 2, nearest (`nn.Upsample(scale_factor = 2)`).
+fn up{C H W : dim}(x : ℝ[batch: B, ch: C, h: H, w: W]) -> ℝ[batch: B, ch: C, h: 2 * H, w: 2 * W] =
+  repeat(axis w, 2, repeat(axis h, 2, x))
+
+module Yolo11 {
+  use l0 : Conv3Down{3, 64, 16 * HN, 16 * WN}
+  use l1 : Conv3Down{64, 128, 8 * HN, 8 * WN}
+  use l2 : C3k2{128, 256, 64, 32, 8 * HN, 8 * WN}
+  use l3 : Conv3Down{256, 256, 4 * HN, 4 * WN}
+  use l4 : C3k2{256, 512, 128, 64, 4 * HN, 4 * WN}
+  use l5 : Conv3Down{512, 512, 2 * HN, 2 * WN}
+  use l6 : C3k2{512, 512, 256, 128, 2 * HN, 2 * WN}
+  use l7 : Conv3Down{512, 512, HN, WN}
+  use l8 : C3k2{512, 512, 256, 128, HN, WN}
+  use l9 : Sppf{512, 256, HN, WN}
+  use l10 : C2psa
+  use l13 : C3k2{1024, 512, 256, 128, 2 * HN, 2 * WN}
+  use l16 : C3k2{1024, 256, 128, 64, 4 * HN, 4 * WN}
+  use l17 : Conv3Down{256, 256, 2 * HN, 2 * WN}
+  use l19 : C3k2{768, 512, 256, 128, 2 * HN, 2 * WN}
+  use l20 : Conv3Down{512, 512, HN, WN}
+  use l22 : C3k2{1024, 512, 256, 128, HN, WN}
+  use box0 : Box{256, 4 * HN, 4 * WN}
+  use box1 : Box{512, 2 * HN, 2 * WN}
+  use box2 : Box{512, HN, WN}
+  use cls0 : Cls{256, 4 * HN, 4 * WN}
+  use cls1 : Cls{512, 2 * HN, 2 * WN}
+  use cls2 : Cls{512, HN, WN}
+
+  fn apply(x : ℝ[batch: B, ch: 3, h: 32 * HN, w: 32 * WN]) -> ℝ[batch: B, ch: 144, a: 21 * HN * WN] =
+    let b4 = l4.apply(l3.apply(l2.apply(l1.apply(l0.apply(x)))))
+    let b6 = l6.apply(l5.apply(b4))
+    let b10 = l10.apply(l9.apply(l8.apply(l7.apply(b6))))
+    let n13 = l13.apply(concat(axis ch, up(b10), b6))
+    let p3 = l16.apply(concat(axis ch, up(n13), b4))
+    let p4 = l19.apply(concat(axis ch, l17.apply(p3), n13))
+    let p5 = l22.apply(concat(axis ch, l20.apply(p4), b10))
+    let r3 = flat3(concat(axis ch, box0.apply(p3), cls0.apply(p3)))
+    let r4 = flat4(concat(axis ch, box1.apply(p4), cls1.apply(p4)))
+    let r5 = flat5(concat(axis ch, box2.apply(p5), cls2.apply(p5)))
+    concat(axis a, r3, concat(axis a, r4, r5))
+}
+
+-- A scale's raw outputs decoded, as Ultralytics' Detect head decodes them:
+-- the expected distance of each side (left, top, right, bottom) over its
+-- 16 bins, the box from the anchor at the cell's centre, its centre and
+-- size times the scale's stride, and the class scores' sigmoid.
+fn decode{H W : dim}(r : ℝ[batch: B, ch: 144, h: H, w: W], stride : ℝ[]) -> ℝ[batch: B, ch: 84, h: H, w: W] =
+  let p = softmax(axis bin, split(axis ch, ch: 4, bin: 16, r[ch: 0..64]))
+  let d = ein[batch, ch, h, w](p * real(positions(bin: 16)))
+  let ax = real(positions(w: W)) + real(0.5)
+  let ay = real(positions(h: H)) + real(0.5)
+  let x1 = ax - d[ch: 0..1]
+  let y1 = ay - d[ch: 1..2]
+  let x2 = ax + d[ch: 2..3]
+  let y2 = ay + d[ch: 3..4]
+  let c = concat(axis ch, (x1 + x2) / (2 : ℝ), (y1 + y2) / (2 : ℝ))
+  let s = concat(axis ch, x2 - x1, y2 - y1)
+  concat(axis ch, concat(axis ch, c, s) * stride, sigmoid(r[ch: 64..144]))
+
+-- The predictions the non-maximum suppression reads: `[x, y, w, h]` in
+-- the letterboxed image's pixels and the 80 class scores, per anchor.
+fn detect(θ : params Yolo11, x : ℝ[batch: B, ch: 3, h: 32 * HN, w: 32 * WN]) -> ℝ[batch: B, ch: 84, a: 21 * HN * WN] =
+  let r = Yolo11.apply(θ, x)
+  let r3 = split(axis a, h: 4 * HN, w: 4 * WN, r[a: 0..16 * HN * WN])
+  let r4 = split(axis a, h: 2 * HN, w: 2 * WN, r[a: 16 * HN * WN..20 * HN * WN])
+  let r5 = split(axis a, h: HN, w: WN, r[a: 20 * HN * WN..21 * HN * WN])
+  concat(axis a, flat3(decode(r3, (8 : ℝ))), concat(axis a, flat4(decode(r4, (16 : ℝ))), flat5(decode(r5, (32 : ℝ)))))

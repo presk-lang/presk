@@ -212,7 +212,7 @@ fn accesses(k: &Kernel) -> Vec<(usize, Vec<Expr>, bool)> {
                 out.push((*b, ix.clone(), false));
                 ix.iter().for_each(|x| expr(x, out));
             }
-            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::VBin(_, a, b) => {
+            Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) | Expr::VBin(_, a, b) => {
                 expr(a, out);
                 expr(b, out);
             }
@@ -266,11 +266,14 @@ fn buf_name(k: &Kernel, b: usize) -> String {
 /// runs from 0 to a literal bound (every kernel's does), no loop variable is
 /// assigned, every access indexes each axis by an affine function of the
 /// loop variables, and every branch on a computed value only assigns
-/// scalars (the SCoP form selects them).
+/// scalars (the SCoP form selects them). A branch on an affine comparison
+/// of the loop variables, a window's guard (D222), is static control
+/// whatever it guards.
 pub fn static_control(k: &Kernel) -> std::result::Result<(), String> {
     let mut loop_vars = BTreeSet::new();
     let mut reasons: Vec<String> = Vec::new();
     fn walk(stmts: &[Stmt], vars: &mut BTreeSet<usize>, reasons: &mut Vec<String>) {
+        let on_loops = |e: &Expr, vars: &BTreeSet<usize>| affine(e).is_some_and(|(vs, _)| vs.iter().all(|(v, _)| v.strip_prefix('i').and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| vars.contains(&n))));
         for s in stmts {
             match s {
                 Stmt::For { var, body, .. } => {
@@ -278,6 +281,7 @@ pub fn static_control(k: &Kernel) -> std::result::Result<(), String> {
                     walk(body, vars, reasons);
                 }
                 Stmt::SetL { var, .. } => reasons.push(format!("it assigns the loop variable `i{var}`")),
+                Stmt::If { cond: Expr::ICmp(_, a, b), then } if on_loops(a, vars) && on_loops(b, vars) => walk(then, vars, reasons),
                 Stmt::If { then, .. } => {
                     if !then.iter().all(|s| matches!(s, Stmt::Set { .. } | Stmt::SetI { .. })) {
                         reasons.push("a branch on a computed value guards more than scalars".into());
@@ -360,7 +364,7 @@ pub fn index_bounds(k: &Kernel) -> Vec<u64> {
     let mut cmps: Vec<(Expr, Expr)> = Vec::new();
     fn find(e: &Expr, out: &mut Vec<(Expr, Expr)>) {
         match e {
-            Expr::Cmp(_, a, b) => {
+            Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) => {
                 out.push(((**a).clone(), (**b).clone()));
                 find(a, out);
                 find(b, out);

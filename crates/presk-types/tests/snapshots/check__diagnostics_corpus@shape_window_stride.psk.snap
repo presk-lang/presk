@@ -1,0 +1,14 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_window_stride.psk
+---
+[E1007] Error: the `stride` of a window must be a positive constant
+   ,-[ examples/tests/diag/shape_window_stride.psk:6:62 ]
+   |
+ 6 | fn f(x : ℝ[t: 8]) -> ℝ[] = sum(window(axis t, k: 2, stride = S, x))
+   |                                                              |  
+   |                                                              `-- not a positive constant
+   | 
+   | Note: the window's length is a floor by its stride, and its access `s·i + d·k − p0` multiplies the positions by the stride and the dilation: both are literals or `const`s
+---'

@@ -577,8 +577,171 @@ fn ad_through_concat_slice_max_min_matches_finite_differences() {
     assert!(zeros > 0 && zeros < checked, "some elements unselected or clamped, others not: {zeros} of {checked}");
 }
 
+/// The derivatives of `window` (plan 0.19.0 step 1, D222, statement CB1):
+/// a window's adjoint adds each cotangent back into the position it read,
+/// so the parameters before a window (the first convolution's, the
+/// depthwise one's scale) get their gradient through it. At 128 bits, the
+/// statement's precision, AD agrees with central finite differences of
+/// step 2⁻⁴⁰ within 2⁻⁶⁰ of the gradient's scale (the difference's error
+/// is about h², the rounding's 2⁻¹²⁸/h).
+#[test]
+fn ad_through_window_matches_finite_differences() {
+    let bits = 128;
+    let rel = "examples/tests/data/window_grad.psk";
+    let out = run(rel, &[], "loss_grad", &[("B", 2)], bits);
+    let (prog, core) = prepare(rel, &[]);
+    let loss = core.find("loss").unwrap();
+    let dims: std::collections::BTreeMap<_, _> = core.func(loss).dims.iter().map(|d| (*d, match prog.dim_name(*d).as_str() { "B" => 2, _ => 1 })).collect();
+    let (theta, x, y) = (out.inputs[0].1.clone(), out.inputs[1].1.clone(), out.inputs[2].1.clone());
+    let mut interp: Interp<Float> = Interp::new(&core, &prog, bits);
+    let h = Float::with_val(bits, 2f64.powi(-40));
+    let tol = Float::with_val(bits, 2f64.powi(-60));
+    let mut checked = 0;
+    for path in &leaf_paths(&theta) {
+        let Value::Real(t) = get_leaf(&theta, path) else { continue };
+        let Value::Real(g) = get_leaf(&out.result, path) else { panic!("gradient leaf missing") };
+        assert_eq!(t.axes, g.axes, "leaf {path:?} keeps its axes");
+        for i in 0..t.data.len() {
+            let plus = set_leaf_elem(&theta, path, i, Float::with_val(bits, &t.data[i] + &h));
+            let minus = set_leaf_elem(&theta, path, i, Float::with_val(bits, &t.data[i] - &h));
+            let fp = scalar(&interp.call(loss, dims.clone(), vec![plus, x.clone(), y.clone()]).unwrap());
+            let fm = scalar(&interp.call(loss, dims.clone(), vec![minus, x.clone(), y.clone()]).unwrap());
+            let fd = (fp - fm) / (Float::with_val(bits, 2) * &h);
+            let err = (Float::with_val(bits, &fd - &g.data[i])).abs();
+            let scale = Float::with_val(bits, g.data[i].clone().abs()).max(&Float::with_val(bits, 1));
+            assert!(err <= Float::with_val(bits, &tol * &scale), "leaf {path:?}[{i}]: ad = {}, fd = {}, err = {err}", g.data[i], fd);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 3 * 2 * 3 + 2 * 3 * 2 + 2 + 2 * 3 * 2, "every element of k1, k2, s and d");
+}
+
+/// The derivatives of `max` and `min` over an axis, `max_pool` and
+/// `repeat` (plan 0.19.0 step 2, D223, statement CB1): a max's cotangent
+/// goes to the position whose value it gives, a pool's through the windows
+/// of its operand and of its mask, `repeat`'s is summed over the copies.
+/// At 128 bits AD agrees with central finite differences of step 2⁻⁴⁰
+/// within 2⁻⁶⁰ of the gradient's scale, as for `window`: no position of a
+/// max is within the step of a tie.
+#[test]
+fn ad_through_pools_matches_finite_differences() {
+    let bits = 128;
+    let rel = "examples/tests/data/pool_grad.psk";
+    let out = run(rel, &[], "loss_grad", &[("B", 2), ("T", 4)], bits);
+    let (prog, core) = prepare(rel, &[]);
+    let loss = core.find("loss").unwrap();
+    let dims: std::collections::BTreeMap<_, _> = core.func(loss).dims.iter().map(|d| (*d, match prog.dim_name(*d).as_str() { "B" => 2, "T" => 4, _ => 1 })).collect();
+    let inputs: Vec<Value<Float>> = out.inputs.iter().skip(1).map(|(_, v)| v.clone()).collect();
+    let theta = out.inputs[0].1.clone();
+    let mut interp: Interp<Float> = Interp::new(&core, &prog, bits);
+    let h = Float::with_val(bits, 2f64.powi(-40));
+    let tol = Float::with_val(bits, 2f64.powi(-60));
+    let mut checked = 0;
+    for path in &leaf_paths(&theta) {
+        let Value::Real(t) = get_leaf(&theta, path) else { continue };
+        let Value::Real(g) = get_leaf(&out.result, path) else { panic!("gradient leaf missing") };
+        assert_eq!(t.axes, g.axes, "leaf {path:?} keeps its axes");
+        for i in 0..t.data.len() {
+            let mut at = |v: Float| {
+                let mut args = vec![set_leaf_elem(&theta, path, i, v)];
+                args.extend(inputs.iter().cloned());
+                scalar(&interp.call(loss, dims.clone(), args).unwrap())
+            };
+            let fp = at(Float::with_val(bits, &t.data[i] + &h));
+            let fm = at(Float::with_val(bits, &t.data[i] - &h));
+            let fd = (fp - fm) / (Float::with_val(bits, 2) * &h);
+            let err = (Float::with_val(bits, &fd - &g.data[i])).abs();
+            let scale = Float::with_val(bits, g.data[i].clone().abs()).max(&Float::with_val(bits, 1));
+            assert!(err <= Float::with_val(bits, &tol * &scale), "leaf {path:?}[{i}]: ad = {}, fd = {}, err = {err}", g.data[i], fd);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2 + 2 + 2 * 4 + 3, "every element of pool.s, spp.s, spp.k and ext.q");
+}
+
+/// `batch_norm` and its states (plan 0.19.0 step 3, D224), at 128 bits, in
+/// both modes. A training run's program normalizes by the batch: its loss is
+/// the first component of `loss`'s value, its states the second, and the
+/// gradient through the batch's statistics agrees with central differences
+/// on every leaf, a state's being 0 since the loss does not read it there.
+/// Every other evaluation's normalizes by the states: the gradient agrees on
+/// every parameter, and is 0 on each state, a constant to every gradient,
+/// though the loss reads it.
+#[test]
+fn ad_through_batch_norm_matches_finite_differences() {
+    let bits = 128;
+    let rel = "examples/tests/train/bn_sgd.psk";
+    for mode in [presk_core::inference::Mode::Training, presk_core::inference::Mode::Inference] {
+        chdir_root();
+        let mut sm = SourceMap::new();
+        let id = sm.load(Path::new(rel)).unwrap();
+        let (program, _) = parse_file(&sm, id);
+        let (prog, _) = elab::elaborate(&mut sm, id, program, &Options::default());
+        let (typed, _) = check::check(&sm, &prog);
+        let (mut core, diags) = presk_core::lower::lower_with(&prog, &typed, &presk_core::lower::Options { unroll_stack: false, mode });
+        assert!(diags.is_empty(), "{}", render_all(&diags, &sm, false));
+        let diags = presk_core::ad::transform(&mut core);
+        assert!(diags.is_empty(), "{}", render_all(&diags, &sm, false));
+        let training = mode == presk_core::inference::Mode::Training;
+        assert_eq!(core.writes.get("loss").map(Vec::len), training.then_some(2), "the training mode's loss writes the two states");
+        let opts = RunOptions { entry: "loss_grad".into(), dims: vec![("B".into(), 4)], seed: 0, bits, digits: 12 };
+        let out = presk_interp::run(&core, &prog, &opts).unwrap();
+        let loss = core.find("loss").unwrap();
+        let dims: std::collections::BTreeMap<_, _> = core.func(loss).dims.iter().map(|d| (*d, 4u64)).collect();
+        let (theta, batch) = (out.inputs[0].1.clone(), out.inputs[1].1.clone());
+        let mut interp: Interp<Float> = Interp::new(&core, &prog, bits);
+        let h = Float::with_val(bits, 2f64.powi(-40));
+        let tol = Float::with_val(bits, 2f64.powi(-60));
+        let (mut checked, mut zero) = (0, 0);
+        for path in &leaf_paths(&theta) {
+            let Value::Real(t) = get_leaf(&theta, path) else { continue };
+            let Value::Real(g) = get_leaf(&out.result, path) else { panic!("gradient leaf missing") };
+            let state = path.last().is_some_and(|n| n == "mean" || n == "var");
+            for i in 0..t.data.len() {
+                if state {
+                    assert!(g.data[i].is_zero(), "{mode:?}: the state {path:?}[{i}] has a gradient {}", g.data[i]);
+                    zero += 1;
+                    if !training {
+                        continue;
+                    }
+                }
+                let mut at = |v: Float| {
+                    let value = interp.call(loss, dims.clone(), vec![set_leaf_elem(&theta, path, i, v), batch.clone()]).unwrap();
+                    match value {
+                        Value::Tuple(parts) if training => scalar(&parts[0]),
+                        v => scalar(&v),
+                    }
+                };
+                let fp = at(Float::with_val(bits, &t.data[i] + &h));
+                let fm = at(Float::with_val(bits, &t.data[i] - &h));
+                let fd = (fp - fm) / (Float::with_val(bits, 2) * &h);
+                let err = (Float::with_val(bits, &fd - &g.data[i])).abs();
+                let scale = Float::with_val(bits, g.data[i].clone().abs()).max(&Float::with_val(bits, 1));
+                assert!(err <= Float::with_val(bits, &tol * &scale), "{mode:?}: leaf {path:?}[{i}]: ad = {}, fd = {}, err = {err}", g.data[i], fd);
+                checked += 1;
+            }
+        }
+        assert_eq!(zero, 16, "{mode:?}: the 16 elements of the two states");
+        assert_eq!(checked, 16 + 8 + 1 + 16 + if training { 16 } else { 0 }, "{mode:?}: w1, w2, b2, the scale and shift, and in training the states");
+    }
+}
+
 /// The specification's examples of plan 0.17.0 step 6 (presk-specs
 /// `examples/rope/`, `examples/concat/`), at the reference's precision.
+/// An assumed assertion holds at the run's dimensions (plan 0.19.0 step 1,
+/// D222): `both` runs at D = 24, H = 5, and is refused at D = 13 and at
+/// H = 2, each by its assertion's text.
+#[test]
+fn assumed_assertions_hold_at_the_run() {
+    let (prog, core) = prepare("examples/tests/data/assumed_facts.psk", &[]);
+    let at = |d: u64, h: u64| presk_interp::run(&core, &prog, &RunOptions { entry: "both".into(), dims: vec![("D".into(), d), ("H".into(), h)], seed: 0, bits: 64, digits: 12 });
+    assert!(at(24, 5).is_ok());
+    for (d, h, text) in [(13, 5, "static assertion violated: `D % 12 == 0` is false for D = 13"), (24, 2, "static assertion violated: `H >= 3` is false for H = 2")] {
+        let e = at(d, h).err().expect("refused at the run's dimensions");
+        assert!(e.message.contains(text), "{}", e.message);
+    }
+}
+
 #[test]
 fn golden_rope_and_concat() {
     snap("rope_attention2", &run("examples/spec/rope/rope.psk", &[], "attention2", &[("B", 2), ("T", 8)], 256));

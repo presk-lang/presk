@@ -119,6 +119,24 @@ module Linear{In Out : dim} {
   composed with `∘`.
 - **`fn`** members are functions of the module; inside a module body the
   module's parameters and sub-modules are in scope (`l1.apply(x)`).
+- **`state names : type [init = initializer]`** (0.19.0 step 3, plan
+  0.19.0 §3.4, question 90) declares a module's **states**: leaves of its
+  tree, in the order of the declarations among its parameters, with the
+  same types and initializers, that the gradient does not reach (a
+  constant to every `grad`: their cotangent is 0) and no optimizer
+  updates. `state` is a word at the start of a member, as `model` is at the
+  start of a declaration, so it remains a name elsewhere. Inside the
+  module a state's name is a variable, as a parameter's. In 0.19.0 a state
+  is updated by `batch_norm` alone (below): a training run's evaluation
+  computes its new value, and every other evaluation reads it.
+  `examples/coverage/resnet20.psk` has BatchNorm's running statistics as
+  states.
+- **`static assert cond`** as a member (the same step) states a fact of
+  the module's type parameters, `static assert N >= 1`: it is assumed in
+  the module's functions and is an obligation at every call that
+  instantiates them, as a file's assertion on its dimensions is a fact of
+  its file (D222). A module whose window reads an axis of its type
+  parameter's length states it (`E2017` otherwise).
 
 ### Initializers
 
@@ -301,7 +319,15 @@ leaf of a parameter tree.
 An **axis list** is comma-separated; each axis is `dimexpr`, `name: dimexpr`,
 or `...` (any number of leading axes): `ℝ[In, Out]`, `ℝ[batch: B, seq: T]`,
 `ℝ[..., model: D]`. A dimension expression is an ordinary expression (`D`,
-`4*D`, `D / H`, `m.V`); its arithmetic is interpreted in step 2.
+`4*D`, `D / H`, `m.V`); its arithmetic is interpreted in step 2. Since
+0.19.0 step 1 a dimension can also be a **floor** `⌊e / k⌋`, by a positive
+constant `k`: the length of a strided `window` (below; question 88, the
+floor decided). No source form writes one; the checker computes it from a
+window, keeps it as a term while `e` depends on the dimensions, in a form
+whose numerator has coefficients in `0..k` (`⌊(T − 1)/2⌋ + 1` is printed
+`⌊(T + 1)/2⌋`), and computes it once they are given. So a function whose
+result's length is a strided window's of a symbolic length lets the
+checker infer that type, or returns a reduction of it.
 
 ## Expressions
 
@@ -383,14 +409,23 @@ with warning `W0001`; in a module it is an error.
 
 **Facts and assertions.** `dim T <= N` records the fact `T ≤ N`.
 `static assert` accepts `a == b`, `a <= b`, `a < b`, `a >= b`, `a > b` and
-`a % k == 0` (`k` a positive constant) over dimension expressions. It is
-decided for *all* values in ℕ of the symbolic dimensions: a failing assertion
-reports a counterexample (`fails for T = 1`); an assertion the procedure
-cannot decide is an error rather than a silent pass. The assertions of a
-file are decided last, after its constants, dimensions and types, which do
-not see them: an assertion adds no fact. (The reference reads a symbolic
-assertion as a constraint on the file's dimensions; the compiler refuses
-one that does not hold for every value, `E1004`.)
+`a % k == 0` (`k` a positive constant) over dimension expressions. One that
+mentions no symbolic dimension must hold (`E1004` otherwise). One that
+mentions a symbolic dimension is a fact of its file (since 0.19.0 step 1,
+the reference's requirement "Static assertions"): when the other facts
+entail it, it is a check; when they do not, it is how a program states a
+lower bound or a divisibility, and the checker assumes it. After `static
+assert D % 12 == 0`, `D / 12` is a dimension; after `static assert H >= 3`,
+a window of 3 over an axis of length `H` has a position. An assumed
+assertion is an obligation wherever its dimension gets a value: at every
+call that gives it another (`E1004`, "this call does not satisfy …"), and at
+the run's dimensions (`E7001`, "static assertion violated"). An assertion
+the facts contradict is refused (`E1004`, "contradicts the facts"); the
+procedure shows a contradiction it can prove, so a file whose facts have no
+solution it cannot see runs at no dimension. The assertions of a file are
+decided after its constants and dimensions and before its types, which see
+them. (A bound `dim T <= N` is still not imposed at a call: only the
+assertions the checker assumes are.)
 
 **Types.** `ℝ[axes]` and `idx[N][axes]` become shapes whose axis lengths are
 linear forms; `...` must be the first axis. `nat int rat f64 bool key` are the
@@ -464,8 +499,14 @@ operands carry the same name `n` (`q * k` both have `seq`) and exactly one
 *copy* `n<digits>` of it is unmatched — in the output but in no operand
 (`seq2` for the scores) or in one operand but not in the output (`seq2` of
 the attention weights against `v`) — the right operand's `n` is renamed to
-that copy; more than one candidate is an error. This is the provisional
-reading of the specification's `seq`/`seq2` convention.
+that copy; more than one candidate is an error. A copy carried by an
+operand must have the length of the axis it renames, the right
+operand's `n` (until 0.19.0 step 3 the left one's, which accepted the same
+programs where the two are equal and refused a convolution's kernel on
+the left: in `ein[batch, ch, h, w](k * p)` with `k : ℝ[ch: O, ch2: I, kh:
+3, kw: 3]` and windows `p` of `I` channels named `ch`, the windows' `ch` is
+`ch2`, so the result's channel axis is the kernel's). This is the
+provisional reading of the specification's `seq`/`seq2` convention.
 
 **Calls.** Arguments are positional or named (`name = e`); a parameter with
 a default may be omitted; `axis a` and `name: dim` are the axis forms.
@@ -527,12 +568,93 @@ tensors element by element, broadcast as `+` broadcasts: at a tie `max` and
 `concat(axis a, x, y)`, which joins two real tensors along an axis both
 carry by name, their shapes equal but for its length (`E2008` for an
 operand without the axis: there is no implicit axis of length one, and the
-slice `e[a: i..i+1]` gives one; `E2003` for shapes that differ otherwise).
+slice `e[a: i..i+1]` gives one; `E2003` for shapes that differ otherwise);
+`window(axis a, off: K, stride = s, dilation = d, pad = (p0, p1), x)`
+(0.19.0 step 1, plan 0.19.0 §3.1, question 88), a view of a real tensor's
+axis `a`, of length `N`, as two axes: `a` itself at the length `⌊(N + p0 +
+p1 − d·(K − 1) − 1) / s⌋ + 1` and, right after it, a new axis `off` of
+length `K`, the element `(i, k)` being `x[a: s·i + d·k − p0]`, or 0 where
+that index is outside `0..N`. The three named arguments are optional,
+default 1, 1 and `(0, 0)`. `K` and the padding are dimensions, `K ≥ 1`
+and the padding `≥ 0` for every value of them (`E2017` otherwise); the
+stride and the dilation are positive constants, literals or `const`s
+(`E1007` otherwise), so that the length is a floor by a constant and the
+position read is affine; `off` is named apart from the tensor's axes
+(`E2003`). A window with no position, `N + p0 + p1 < d·(K − 1) + 1`, is
+refused unless the facts entail that it has one (`E2017`, "the window has
+no position"); where `N` is symbolic, a program states it by a static
+assertion, which the error's help names (`static assert H >= 3`). A
+convolution is then an `ein` over its windows, one per spatial axis:
+
+<!-- psk: none (a fragment: the convolution of `x : ℝ[batch: B, ch: C, h: H, w: W]` by `k : ℝ[out: O, ch: C, kh: 3, kw: 3]`) -->
+```text
+let p = window(axis w, kw: 3, pad = (1, 1), window(axis h, kh: 3, pad = (1, 1), x))
+ein[batch, out, h, w](p * k)
+```
+
+a depthwise one keeps the channel axis in the result (`ein[batch, ch, h,
+w](p * d)` with `d : ℝ[ch: C, kh: 3, kw: 2]`), a grouped one `split`s the
+channel axis first, and a one-dimensional one is a single window
+(`examples/tests/data/window_grad.psk` has a stride of 2 with a symmetric
+padding, a dilation of 2, and TensorFlow's asymmetric padding `(0, 1)`).
+A window is a view: it rounds nothing, and the precision analysis gives it
+no error term. A mask's window, of a `bool[…]` tensor, is a mask, `false`
+in the padding (0.19.0 step 2, question 88).
+`max(axis a, x)` and `min(axis a, x)` (0.19.0 step 2, plan 0.19.0 §3.2)
+remove axis `a`: the elementwise `max` (`min`) folded along the axis in
+its order, so that at a tie the later position gives the value, a zero's
+sign included; with a mask, `max(axis a, x, where = m)`, `m : bool[S2]`
+broadcasting into `x` as `softmax`'s mask does, over the positions `m`
+allows. A row the mask empties has no max: the interpreter stops there
+(`E7001`), as on a masked softmax's empty row, and the kernels give 0.
+`max_pool(axis a, off: K, stride = s, dilation = d, pad = (p0, p1), x)`
+takes `window`'s arguments: the max over each window of axis `a` of the
+positions it reads inside the axis, the axis at the window's length and
+the window's axis `off` removed. Its padding holds no value, not 0 or
+`−∞`: it is `max(axis off, window(…, x), where = window(…, m))`, `m` a
+mask of `true` over the axis. Every position must read an element of the
+axis (`E2018`, with the position and what it reads): with numbers each
+position is tried, and with dimensions the facts must entail that the
+first position reaches the axis, `p0 ≤ d·(K − 1)`, and that the last
+starts inside it. A two-dimensional pool is two, ResNet-50's `max_pool(axis
+h, kh: 3, stride = 2, pad = (0, 1), max_pool(axis w, kw: 3, stride = 2,
+pad = (0, 1), x))`, the same value and the same position as the max over
+the 3 × 3 windows in row-major order. `repeat(axis a, n, x)` reads axis
+`a`, of length `N`, as an axis of length `n·N` whose element `j` is `x[a:
+⌊j / n⌋]`, nearest upsampling, `n` a positive constant (`E1007`), as a
+window's stride is. All three are exact (`examples/tests/data/pool_grad.psk`
+has ResNet-50's pool, YOLO11's 5 × 5 pool padded `(2, 2)` twice in a row,
+a dilated one, YOLO's upsampling by 2 and a running max over a causal
+mask).
+`batch_norm(axis c, x, weight, bias, mean, var, momentum = m, eps = e)`
+(0.19.0 step 3, plan 0.19.0 §3.4), PyTorch's `F.batch_norm` over the
+channel axis `c` of `x`, whose every other axis it normalizes over, all of
+them named and the shape closed (`E2002`): `weight`, `bias`, `mean` and
+`var` are vectors of the axis `c` by its name, `ℝ[ch: C]` (`E2003`), and
+`mean` and `var` are states of the function's module (`E2019`);
+`momentum` (0.1) and `eps` (10⁻⁵) are decimal constants, `0 ≤ m ≤ 1` and
+`e > 0`. Its result has `x`'s type. A training run's evaluation
+normalizes by the batch's statistics, `(x − μ)·(1/√(σ² + e))·weight +
+bias` with `μ` and the biased `σ²` over the reduced axes, and updates the
+states to `(1 − m)·mean + m·μ` and `(1 − m)·var + m·σ²·n/(n − 1)`, `n`
+the number of elements a channel's statistics read (PyTorch's unbiased
+variance in the update); every other evaluation normalizes by the states,
+`(x − mean)·(1/√(var + e))·weight + bias`. These are the two modes that
+decide `dropout` (question 78): a function lowered for a training run
+returns the states it writes beside its value, its callers carry them up
+to the objective, and the run puts them in `θ` after the optimizer's step
+("Training", below). A state written under a `stack`, inside a lambda,
+into a tree that is not a parameter of the function, or twice in one
+evaluation is refused where a training run's objective reaches it
+(`E5003`) and left alone elsewhere, since only a training run reads it
+(`examples/tests/train/bn_sgd.psk`, `examples/coverage/resnet20.psk`).
 Not implemented: `vjp`, `jvp` (error `E2012`). Initializers are not builtins but
 the vocabulary of the `init =` clause: see "Initializers" above.
 
-**Configuration blocks** are checked against schemas: `optimizer` fields
-`lr betas weight_decay grad_clip schedule eps`; `training run` fields `model
+**Configuration blocks** are checked against schemas: `optimizer adamw`
+fields `lr betas weight_decay grad_clip schedule eps`, and since 0.19.0
+step 3 `optimizer sgd` fields `lr momentum weight_decay nesterov grad_clip
+schedule` (`nesterov = true` needs a `momentum`, `E2010`); `training run` fields `model
 objective optimizer data epochs parallel precision` plus `checkpoint every N
 steps to "path"` (`model`, `objective`, `optimizer` required; `objective`
 must be a top-level function whose first parameter is `params <model>`;
@@ -718,8 +840,9 @@ What lowering does:
   combined with `stack_params L`.
 - **Builtins become primitives** whose axes are designated by *name*
   (`mean axis model`, `softmax axis seq2`, `index seq: -1`, `slice pair:
-  0..1`, `concat pair`), because runtime tensors carry the axis names of
-  their types, and a slice's bounds are dimensions, given values where the
+  0..1`, `concat pair`, `window h, kh: 3 stride 2 pad (1, 1)`), because
+  runtime tensors carry the axis names of their types, and a slice's bounds
+  and a window's length and padding are dimensions, given values where the
   function is called; `clamp` lowers to a `max` and a `min`; `ein` records the relabeled
   axis names of each operand and of the output; `split_heads 12x64` carries
   the head constants; `real` injects a hyperparameter into `ℝ[]`.
@@ -792,7 +915,29 @@ fn Linear.apply.vjp{In Out}(θ : params Linear{In, Out}, x : ℝ[..., In], ct : 
   the second operand (`min` likewise with `heaviside(x2 − x1)`); a `concat`'s
   adjoint is two `slice`s of the cotangent, and a slice's is the cotangent
   placed into zeros, `slice_vjp` (`examples/tests/data/concat_grad.psk` checks them
-  against finite differences at 512 bits).
+  against finite differences at 512 bits). Since 0.19.0 step 1 a
+  `window`'s adjoint is `window_vjp x, c`, the **overlap-add**: zeros like
+  `x`, then each element `(i, k)` of the cotangent added into the position
+  `s·i + d·k − p0` it was read from, in the cotangent's row-major order,
+  each addition rounded as a sum's; it is linear in its cotangent and its
+  own adjoint is the window. A transposed convolution is therefore
+  available as the derivative of a window without being a primitive
+  (`examples/tests/data/window_grad.psk` checks the adjoints against central
+  differences at 128 bits). Since 0.19.0 step 2 a max over an axis gives
+  its operand the cotangent, broadcast along the axis, times
+  `max_indicator axis a x`, 1 at the position whose value it gives (the last
+  of equal maxima, among the positions its mask allows) and 0 elsewhere,
+  which has no derivative of its own; `min` likewise. A pool's derivative
+  is the window's of the max's, and `repeat`'s cotangent is summed over its
+  `n` copies, a `split` of the axis and a `sum`
+  (`examples/tests/data/pool_grad.psk` checks them against central
+  differences at 128 bits). Since 0.19.0 step 3 **no adjoint flows into a
+  state** (a read of `θ.s` contributes none to `θ`'s cotangent), so a
+  state's leaf of a gradient is 0; and a function that returns the states
+  it writes beside its value, in a training run's program, has the
+  cotangent of its value alone, its writes getting none
+  (`examples/tests/train/bn_sgd.psk` checks `batch_norm`'s two readings
+  against central differences at 128 bits).
 - **No adjoint** flows into hyperparameters (`nat`, `f64`), indices, keys, or
   through `argmax`/`sample`; the regularity analysis has already rejected
   `grad` where that would be a mistake.
@@ -1086,7 +1231,10 @@ ten units of roundoff at `--bits` (`make delta-p`; the `precision` chapter,
   is computed, an entry whose body (or a function it calls, a closure it
   applies, a fold of count at least one) holds an operation undefined at
   the dimensions given is refused, `E7003`: a `mean` over no element, a
-  selection outside its axis, `embed`, `cross_entropy`, `argmax` or `sample`
+  selection outside its axis, a `window` with no position (since 0.19.0
+  step 1; the checker refuses one whose position its facts do not entail,
+  so this guards only dimensions a call leaves undetermined), `embed`,
+  `cross_entropy`, `argmax` or `sample`
   with no index below `V`, or their derivatives; so is an entry a type of
   whose parameters has no value (indices below 0). The check reads types,
   not values, on every executor; a division by zero stays an error of the
@@ -1179,6 +1327,28 @@ as Presk aligns it; `split_heads`/`merge_heads` → two small
 helpers emitted in every file; `cross_entropy` → `F.cross_entropy(…,
 reduction="none")` per position; `argmax`, `sample` (`torch.multinomial` of
 the softmax, PyTorch's draws);
+`window(axis a, off: K, stride = s, dilation = d, pad = (p0, p1), x)` →
+`F.pad(x, (…, p0, p1)).unfold(k, d * (K - 1) + 1, s)[..., ::d]`, the new
+axis moved after `a` (`.movedim(-1, k + 1)`) when `a` is not the last, the
+padding and the dilation's slice left out at their defaults, and a
+strided window's length `(N + 1) // 2` in a shape check (0.19.0 step 1),
+and a mask's window padded with `value=False`;
+`max(axis a, x)` → `x.flip(k).max(dim=k).values`, read backwards so that
+the first of equal maxima `max(dim)` returns, whose gradient it takes, is
+Presk's last (`amax` would split a tie's gradient); with `where = m`, the
+mask expanded to `x`, the refused positions filled with `-inf`, and `0.0`
+along a row it empties, as the kernels give; `min` likewise;
+`max_pool(…)` → the window's `unfold` over `F.pad(x, …,
+value=float("-inf"))`, then `.flip(-1).max(dim=-1).values`, no window
+reading padding alone (`E2018`); `repeat(axis a, n, x)` →
+`x.repeat_interleave(n, dim=k)` (0.19.0 step 2);
+a `state` → a buffer, `self.register_buffer("mean", …)`, in the module's
+state dict and not among its parameters, and `batch_norm(axis c, …)` →
+`F.batch_norm(x.movedim(k, 1), mean.detach(), var.detach(), weight,
+bias, training=training, momentum=m, eps=e).movedim(1, k)`, under the
+`training` switch every function reaching it takes, as a function `uses
+Rand` does: `train.py` turns it on, so that the buffers update in place,
+and the states detached, since no gradient reaches them (0.19.0 step 3);
 `real(t)` of an index tensor → `.to(default dtype)`; a hyperparameter
 injected into `ℝ` (`sqrt(HD : ℝ)`) stays a Python number (`math.sqrt`).
 Presk broadcasts by leading prefix or by name where PyTorch broadcasts from

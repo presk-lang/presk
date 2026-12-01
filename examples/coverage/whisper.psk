@@ -1,0 +1,211 @@
+-- whisper.psk — Whisper Large v3, the core benchmarks' speech model (plan
+-- 0.19.0 step 5, D226): `openai/whisper-large-v3` at MLPerf's revision
+-- `06f233fe`, as `transformers`' `WhisperForConditionalGeneration` computes
+-- it.
+--
+-- The encoder reads 30 s of audio as 128 log-mel bins of 3 000 frames,
+-- computed on the host as the data's preparation (the feature extractor's
+-- STFT, mel filters and log, `experiments/speech/whisper_to_pskd.py`): two
+-- convolutions of kernel 3 padded (1, 1), the second at stride 2 to 1 500
+-- positions, each with its bias and a GELU (erf's), the positions' table
+-- added (the checkpoint's, sinusoidal), 32 blocks normalized before each
+-- sublayer, and a last LayerNorm. The decoder reads the tokens, their
+-- learned positions, 32 blocks of causal self-attention, attention to the
+-- encoder's states and a feed-forward, a last LayerNorm, and the logits
+-- against the token table (the output projection is tied to it). Every
+-- attention has 20 heads of 64; its keys have no bias; its queries are
+-- scaled by 64^−1/2 = 1/8 after their bias, as `transformers` scales them.
+-- Every LayerNorm's ε is 10⁻⁵.
+--
+-- `Whisper.apply` gives the logits of a whole transcript at once, read
+-- with teacher forcing: position t predicts token t + 1, so the greedy
+-- decision at each position is its logits' argmax, and no decoding loop
+-- runs here (the loop is the host's). `encode` gives the encoder's states.
+-- A projection is `x · w`, `w : ℝ[in, out]`, the checkpoint's `weight`
+-- transposed (a `Linear` stores ℝ[out, in]); a convolution's kernel is in
+-- the checkpoint's layout, `[out, in, k]`. `experiments/llama/hf_to_pskd.py
+-- --map whisper` writes the checkpoint's tensors (binary16) as the
+-- program's leaves. The initializers are not the model's.
+const V  : nat = 51866     -- vocab_size
+const D  : nat = 1280      -- d_model
+const H  : nat = 20        -- attention heads, encoder and decoder
+const HD : nat = D / H     -- 64
+const FF : nat = 5120      -- encoder_ffn_dim, decoder_ffn_dim
+const L  : nat = 32        -- encoder_layers, decoder_layers
+const M  : nat = 128       -- num_mel_bins
+const F  : nat = 3000      -- frames of 30 s, one each 10 ms
+const S  : nat = 1500      -- max_source_positions: the encoder's states
+const P  : nat = 448       -- max_target_positions
+static assert D % H == 0
+
+dim B
+dim T <= 448               -- the decoder's tokens
+
+type Mel    = ℝ[batch: B, mel: M, frame: F]
+type Tokens = idx[V][batch: B, seq: T]
+type Enc    = ℝ[batch: B, frame: S, model: D]
+type Dec    = ℝ[batch: B, seq: T, model: D]
+-- A 30-s window and a transcript's tokens, the prompt first.
+type Utterance = (Mel, Tokens)
+
+-- A transcript and the encoder's states it is decoded against.
+type Context = (Tokens, Enc)
+
+module LayerNorm {
+  param γ : ℝ[model: D] init = ones
+  param β : ℝ[model: D] init = zeros
+
+  fn apply(x : ℝ[..., model: D]) -> ℝ[..., model: D] =
+    let μ  = mean(axis model, x)
+    let σ2 = mean(axis model, (x - μ)^2)
+    (x - μ) / sqrt(σ2 + real(1e-5)) * γ + β
+}
+
+module Mlp {
+  param w1 : ℝ[model: D, ff: FF] init = normal(std = 0.02)
+  param b1 : ℝ[ff: FF]           init = zeros
+  param w2 : ℝ[ff: FF, model: D] init = normal(std = 0.02)
+  param b2 : ℝ[model: D]         init = zeros
+
+  fn apply(x : ℝ[..., model: D]) -> ℝ[..., model: D] = gelu(x · w1 + b1) · w2 + b2
+}
+
+-- The heads joined back: `merge` leaves its axis unnamed, these signatures
+-- name it for the output projection.
+fn enc_heads(x : ℝ[batch: B, frame: S, heads: H, hd: HD]) -> ℝ[batch: B, frame: S, od: D] =
+  merge(axis heads, axis hd, x)
+
+fn dec_heads(x : ℝ[batch: B, seq: T, heads: H, hd: HD]) -> ℝ[batch: B, seq: T, od: D] =
+  merge(axis heads, axis hd, x)
+
+-- The encoder's self-attention over its 1 500 positions, unmasked.
+module EncAttention {
+  param wq : ℝ[model: D, qd: D] init = normal(std = 0.02)
+  param bq : ℝ[qd: D]           init = zeros
+  param wk : ℝ[model: D, kd: D] init = normal(std = 0.02)
+  param wv : ℝ[model: D, vd: D] init = normal(std = 0.02)
+  param bv : ℝ[vd: D]           init = zeros
+  param wo : ℝ[od: D, model: D] init = normal(std = 0.02)
+  param bo : ℝ[model: D]        init = zeros
+
+  fn apply(x : Enc) -> Enc =
+    let q = split(axis qd, heads: H, hd: HD, (x · wq + bq) * real(0.125))
+    let k = split(axis kd, heads: H, hd: HD, x · wk)
+    let v = split(axis vd, heads: H, hd: HD, x · wv + bv)
+    let a = softmax(axis frame2, ein[batch, heads, frame, frame2](q * k))
+    enc_heads(ein[batch, frame, heads, hd](a * v)) · wo + bo
+}
+
+-- The decoder's self-attention, causal.
+module DecAttention {
+  param wq : ℝ[model: D, qd: D] init = normal(std = 0.02)
+  param bq : ℝ[qd: D]           init = zeros
+  param wk : ℝ[model: D, kd: D] init = normal(std = 0.02)
+  param wv : ℝ[model: D, vd: D] init = normal(std = 0.02)
+  param bv : ℝ[vd: D]           init = zeros
+  param wo : ℝ[od: D, model: D] init = normal(std = 0.02)
+  param bo : ℝ[model: D]        init = zeros
+
+  fn apply(x : Dec) -> Dec =
+    let q = split(axis qd, heads: H, hd: HD, (x · wq + bq) * real(0.125))
+    let k = split(axis kd, heads: H, hd: HD, x · wk)
+    let v = split(axis vd, heads: H, hd: HD, x · wv + bv)
+    let a = softmax(axis seq2, ein[batch, heads, seq, seq2](q * k), where = causal_mask(seq: T))
+    dec_heads(ein[batch, seq, heads, hd](a * v)) · wo + bo
+}
+
+-- The decoder's attention to the encoder's states.
+module CrossAttention {
+  param wq : ℝ[model: D, qd: D] init = normal(std = 0.02)
+  param bq : ℝ[qd: D]           init = zeros
+  param wk : ℝ[model: D, kd: D] init = normal(std = 0.02)
+  param wv : ℝ[model: D, vd: D] init = normal(std = 0.02)
+  param bv : ℝ[vd: D]           init = zeros
+  param wo : ℝ[od: D, model: D] init = normal(std = 0.02)
+  param bo : ℝ[model: D]        init = zeros
+
+  fn apply(x : Dec, e : Enc) -> Dec =
+    let q = split(axis qd, heads: H, hd: HD, (x · wq + bq) * real(0.125))
+    let k = split(axis kd, heads: H, hd: HD, e · wk)
+    let v = split(axis vd, heads: H, hd: HD, e · wv + bv)
+    let a = softmax(axis frame, ein[batch, heads, seq, frame](q * k))
+    dec_heads(ein[batch, seq, heads, hd](a * v)) · wo + bo
+}
+
+module EncBlock {
+  use attn : EncAttention
+  use ln1, ln2 : LayerNorm
+  use mlp : Mlp
+
+  fn apply(x : Enc) -> Enc =
+    let x = x + attn.apply(ln1.apply(x))
+    x + mlp.apply(ln2.apply(x))
+}
+
+module DecBlock {
+  use attn : DecAttention
+  use cross : CrossAttention
+  use ln1, ln2, ln3 : LayerNorm
+  use mlp : Mlp
+
+  fn apply(x : Dec, e : Enc) -> Dec =
+    let x = x + attn.apply(ln1.apply(x))
+    let x = x + cross.apply(ln2.apply(x), e)
+    x + mlp.apply(ln3.apply(x))
+}
+
+module Encoder {
+  param k1  : ℝ[model: D, mel: M, kf: 3]     init = normal(std = 0.02)
+  param b1  : ℝ[model: D]                    init = zeros
+  param k2  : ℝ[model: D, model2: D, kf: 3]  init = normal(std = 0.02)
+  param b2  : ℝ[model: D]                    init = zeros
+  param pos : ℝ[frame: S, model: D]          init = normal(std = 0.02)
+  use blocks : stack{L}(EncBlock)
+  use ln : LayerNorm
+
+  fn apply(x : Mel) -> Enc =
+    -- 3 000 frames to ⌊(3000 + 2 − 3)/2⌋ + 1 = 1 500, the channels last.
+    let h1 = gelu(ein[batch, model, frame](k1 * window(axis frame, kf: 3, pad = (1, 1), x)) + b1)
+    let h2 = gelu(ein[batch, frame, model](k2 * window(axis frame, kf: 3, stride = 2, pad = (1, 1), h1)) + b2)
+    ln.apply(blocks.apply(h2 + pos))
+}
+
+module Decoder {
+  param tok : ℝ[vocab: V, model: D] init = normal(std = 0.02)
+  param pos : ℝ[seq: P, model: D]   init = normal(std = 0.02)
+  use blocks : stack{L}(DecBlock)
+  use ln : LayerNorm
+
+  fn apply(ids : Tokens, e : Enc) -> ℝ[batch: B, seq: T, vocab: V] =
+    let h = ln.apply(blocks.apply(embed(tok, ids) + pos[seq: 0..T], e))
+    ein[batch, seq, vocab](h * tok)
+}
+
+module Whisper {
+  use encoder : Encoder
+  use decoder : Decoder
+
+  fn apply(x : Mel, ids : Tokens) -> ℝ[batch: B, seq: T, vocab: V] =
+    decoder.apply(ids, encoder.apply(x))
+
+  -- The encoder's states alone.
+  fn encode(x : Mel) -> Enc = encoder.apply(x)
+}
+
+-- The logits of a window's transcript, the entry `presk run --data` takes
+-- a file of utterances for.
+fn logits(θ : params Whisper, u : Utterance) -> ℝ[batch: B, seq: T, vocab: V] =
+  let (x, ids) = u
+  Whisper.apply(θ, x, ids)
+
+-- The greedy decision at each position: the token of the largest logit.
+fn greedy(θ : params Whisper, u : Utterance) -> idx[V][batch: B, seq: T] =
+  argmax(logits(θ, u))
+
+-- The decoder's logits of a transcript against given encoder states: what
+-- the exact reference runs of the decoder apart, the whole model being too
+-- large for it at 128 bits (plan 0.19.0 step 7, D228). The encoder alone is
+-- the entry `Encoder.apply`.
+fn decode(θ : params Decoder, c : Context) -> ℝ[batch: B, seq: T, vocab: V] =
+  let (ids, e) = c
+  Decoder.apply(θ, ids, e)

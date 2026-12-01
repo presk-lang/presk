@@ -371,6 +371,57 @@ impl Lowerer<'_> {
                 let largs = self.args(args, b)?;
                 self.call_fn(id, module, explicit_theta, callee, largs, ty, span, b)
             }
+            // `window`'s named arguments are dimensions the checker read
+            // (D222): only its tensor is a value.
+            Some(Callee::Builtin(name)) if name == "window" => {
+                let x = args.iter().find_map(|a| match a {
+                    Arg::Pos(e) => Some(e),
+                    _ => None,
+                })?;
+                let x = self.expr(x, b)?;
+                let w = self.typed.windows.get(&span)?.clone();
+                b.rule = name;
+                Some(b.emit(None, ty.clone(), Rhs::Prim { op: PrimOp::Window(w), args: vec![x] }, span))
+            }
+            // `max_pool` lowers through a window of its operand and a window
+            // of a mask of `true` over the axis, `false` in the padding, over
+            // which the max of the window's axis is taken (D223).
+            Some(Callee::Builtin(name)) if name == "max_pool" => {
+                let x = args.iter().find_map(|a| match a {
+                    Arg::Pos(e) => Some(e),
+                    _ => None,
+                })?;
+                let x = self.expr(x, b)?;
+                let w = self.typed.windows.get(&span)?.clone();
+                let pool = self.typed.pools.get(&span)?.clone();
+                b.rule = name;
+                let p = b.emit(None, pool.windowed, Rhs::Prim { op: PrimOp::Window(w.clone()), args: vec![x] }, span);
+                let m = b.emit(None, pool.mask.clone(), Rhs::Prim { op: PrimOp::Ones { ty: pool.mask }, args: vec![] }, span);
+                let v = b.emit(None, pool.mask_windowed, Rhs::Prim { op: PrimOp::Window(w.clone()), args: vec![m] }, span);
+                Some(b.emit(None, ty.clone(), Rhs::Prim { op: PrimOp::MaxAxis { axis: w.off }, args: vec![p, v] }, span))
+            }
+            // `repeat(axis a, n, x)`: its count is a constant the checker read.
+            Some(Callee::Builtin(name)) if name == "repeat" => {
+                let (axis, x) = match &args[..] {
+                    [Arg::Axis(id), _, Arg::Pos(x)] => (id.name.clone(), x),
+                    _ => return None,
+                };
+                let x = self.expr(x, b)?;
+                let n = *self.typed.repeats.get(&span)?;
+                b.rule = name;
+                Some(b.emit(None, ty.clone(), Rhs::Prim { op: PrimOp::Repeat { axis, n }, args: vec![x] }, span))
+            }
+            // `batch_norm(axis c, x, weight, bias, mean, var, …)` (D224):
+            // over its batch's statistics in a training run, which update its
+            // two states; over its states in every other evaluation.
+            Some(Callee::Builtin(name)) if name == "batch_norm" => {
+                let pos: Vec<&Expr> = args.iter().filter_map(|a| if let Arg::Pos(e) = a { Some(e) } else { None }).collect();
+                let [xe, we, be, me, ve] = &pos[..] else { return None };
+                let bn = self.typed.batch_norms.get(&span)?.clone();
+                let (x, w, bias, mean, var) = (self.expr(xe, b)?, self.expr(we, b)?, self.expr(be, b)?, self.expr(me, b)?, self.expr(ve, b)?);
+                b.rule = name;
+                Some(self.batch_norm(&bn, [x, w, bias, mean, var], ty, span, b))
+            }
             Some(Callee::Builtin(name)) => {
                 let largs = self.args(args, b)?;
                 self.builtin(&name, largs, ty, span, b)
@@ -494,6 +545,80 @@ impl Lowerer<'_> {
         Some(b.emit(None, ty.clone(), Rhs::Call { f: core, dim_args, args: call_args }, span))
     }
 
+    /// `batch_norm`'s operations (D224). `ty` is `x`'s type; `bn.reduced`
+    /// the axes it normalizes over. In the inference mode it is `(x − mean)
+    /// · (1 / √(var + ε)) · weight + bias`; in the training mode the same
+    /// over the batch's mean `μ` and biased variance `σ²` (nested means over
+    /// the reduced axes), and the states' new values `(1 − m)·mean + m·μ`
+    /// and `(1 − m)·var + m·σ²·n/(n − 1)`, `n` the number of elements a
+    /// channel's statistics read (the sum of a tensor of ones over the
+    /// reduced axes), recorded as the function's writes of the two states
+    /// (`crate::state`). PyTorch's `F.batch_norm` and its update.
+    fn batch_norm(&mut self, bn: &presk_types::check::BatchNorm, [x, w, bias, mean, var]: [VarId; 5], ty: &Ty, span: Span, b: &mut Builder) -> VarId {
+        use presk_types::ty::Shape;
+        let vec_ty = || {
+            let Ty::Real(sh) = ty else { return Ty::scalar_real() };
+            Ty::Real(Shape { prefix: None, axes: sh.axes.iter().filter(|a| a.name.as_deref() == Some(bn.axis.as_str())).cloned().collect() })
+        };
+        let scalar = Ty::scalar_real();
+        let lit = |b: &mut Builder, text: &str| {
+            let f = b.emit(None, Ty::F64, Rhs::Lit(crate::ir::Lit::Float(text.into())), span);
+            b.emit(None, Ty::scalar_real(), Rhs::Prim { op: PrimOp::Real, args: vec![f] }, span)
+        };
+        let prim = |b: &mut Builder, ty: Ty, op: PrimOp, args: Vec<VarId>| b.emit(None, ty, Rhs::Prim { op, args }, span);
+        // The mean over the reduced axes, one axis after the other.
+        let mean_over = |b: &mut Builder, v: VarId| {
+            let Ty::Real(sh) = ty else { return v };
+            let mut cur = sh.clone();
+            let mut out = v;
+            for a in &bn.reduced {
+                cur.axes.retain(|c| c.name != a.name);
+                out = b.emit(None, Ty::Real(cur.clone()), Rhs::Prim { op: PrimOp::Mean { axis: a.name.clone().unwrap_or_default() }, args: vec![out] }, span);
+            }
+            out
+        };
+        let training = self.opts.mode == crate::inference::Mode::Training;
+        let (mu, sigma2, d) = if training {
+            let mu = mean_over(b, x);
+            let d = prim(b, ty.clone(), PrimOp::Sub, vec![x, mu]);
+            let dd = prim(b, ty.clone(), PrimOp::Mul, vec![d, d]);
+            (mu, mean_over(b, dd), d)
+        } else {
+            (mean, var, prim(b, ty.clone(), PrimOp::Sub, vec![x, mean]))
+        };
+        let eps = lit(b, &bn.eps);
+        let ve = prim(b, vec_ty(), PrimOp::Add, vec![sigma2, eps]);
+        let sq = prim(b, vec_ty(), PrimOp::Sqrt, vec![ve]);
+        let one = lit(b, "1");
+        let inv = prim(b, vec_ty(), PrimOp::Div, vec![one, sq]);
+        let n1 = prim(b, ty.clone(), PrimOp::Mul, vec![d, inv]);
+        let n2 = prim(b, ty.clone(), PrimOp::Mul, vec![n1, w]);
+        let y = b.emit(None, ty.clone(), Rhs::Prim { op: PrimOp::Add, args: vec![n2, bias] }, span);
+        if training {
+            let m = lit(b, &bn.momentum);
+            let om = prim(b, scalar.clone(), PrimOp::Sub, vec![one, m]);
+            // n/(n − 1), n the elements of a channel's statistics.
+            let ones_ty = Ty::Real(Shape { prefix: None, axes: bn.reduced.clone() });
+            let ones = prim(b, ones_ty.clone(), PrimOp::Ones { ty: ones_ty }, vec![]);
+            let n = prim(b, scalar.clone(), PrimOp::SumAll, vec![ones]);
+            let nm1 = prim(b, scalar.clone(), PrimOp::Sub, vec![n, one]);
+            let unbias = prim(b, scalar.clone(), PrimOp::Div, vec![n, nm1]);
+            let a = prim(b, vec_ty(), PrimOp::Mul, vec![mean, om]);
+            let c = prim(b, vec_ty(), PrimOp::Mul, vec![mu, m]);
+            let new_mean = b.emit(Some(format!("{}'", bn.mean)), vec_ty(), Rhs::Prim { op: PrimOp::Add, args: vec![a, c] }, span);
+            let u = prim(b, vec_ty(), PrimOp::Mul, vec![sigma2, unbias]);
+            let a = prim(b, vec_ty(), PrimOp::Mul, vec![var, om]);
+            let c = prim(b, vec_ty(), PrimOp::Mul, vec![u, m]);
+            let new_var = b.emit(Some(format!("{}'", bn.var)), vec_ty(), Rhs::Prim { op: PrimOp::Add, args: vec![a, c] }, span);
+            if let Some(theta) = b.theta {
+                let w = self.writes.entry(b.self_id).or_default();
+                w.push(crate::state::Write { tree: theta, path: vec![bn.mean.clone()], value: new_mean, span });
+                w.push(crate::state::Write { tree: theta, path: vec![bn.var.clone()], value: new_var, span });
+            }
+        }
+        y
+    }
+
     fn builtin(&mut self, name: &str, args: Vec<LArg>, ty: &Ty, span: Span, b: &mut Builder) -> Option<VarId> {
         // Its arguments were lowered under their own kinds: what it emits
         // is the builtin's.
@@ -534,8 +659,14 @@ impl Lowerer<'_> {
             "sigmoid" => PrimOp::Sigmoid,
             "sin" => PrimOp::Sin,
             "cos" => PrimOp::Cos,
-            "max" => PrimOp::Max,
-            "min" => PrimOp::Min,
+            "max" => match axis {
+                Some(a) => PrimOp::MaxAxis { axis: a },
+                None => PrimOp::Max,
+            },
+            "min" => match axis {
+                Some(a) => PrimOp::MinAxis { axis: a },
+                None => PrimOp::Min,
+            },
             // `clamp(x, lo, hi)` is `min(max(x, lo), hi)`.
             "clamp" => {
                 let (x, lo, hi) = (*vals.first()?, *vals.get(1)?, *vals.get(2)?);

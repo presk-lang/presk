@@ -39,11 +39,11 @@ impl Elaborator<'_> {
         let mut seen: Vec<&ast::Ident> = Vec::new();
         for member in &m.members {
             match member {
-                Member::Param { names, ty, init, span } => {
+                Member::Param { names, ty, init, state, span } => {
                     let scope = Scope { unit, locals: vec![&locals] };
                     let Some(t) = self.ty(&scope, ty) else { continue };
                     if !matches!(t, Ty::Real(_)) {
-                        self.error(Diagnostic::error("E1009", "a `param` must be a real tensor").label(ty.span(), format!("this type is `{}`", t.display(&self.prog.names()))));
+                        self.error(Diagnostic::error("E1009", format!("a `{}` must be a real tensor", if *state { "state" } else { "param" })).label(ty.span(), format!("this type is `{}`", t.display(&self.prog.names()))));
                         continue;
                     }
                     for n in names {
@@ -52,7 +52,7 @@ impl Elaborator<'_> {
                             continue;
                         }
                         seen.push(n);
-                        params.push(ParamDef { name: n.name.clone(), ty: t.clone(), init: init.clone(), span: *span });
+                        params.push(ParamDef { name: n.name.clone(), ty: t.clone(), init: init.clone(), state: *state, span: *span });
                     }
                 }
                 Member::Use { names, module, span } => {
@@ -66,6 +66,11 @@ impl Elaborator<'_> {
                         seen.push(n);
                         uses.push(UseDef { name: n.name.clone(), module: r.clone(), span: *span });
                     }
+                }
+                // A fact of the module, before its functions are checked.
+                Member::Assert { cond, span } => {
+                    let how = self.static_assert_in(unit, &[&locals], Some(m.name.name.clone()), cond, *span);
+                    self.prog.units[unit].asserts.push((*span, how));
                 }
                 Member::Fn(_) => {}
             }

@@ -1,0 +1,68 @@
+-- bert_squad.psk — BERT-large on SQuAD 1.1 as MLPerf's inference benchmark
+-- runs it, on MLPerf's fine-tuned checkpoint, and its fine-tuning step
+-- (plan 0.19.0 step 6, D227). `experiments/squad/bert_to_pskd.py` converts
+-- the checkpoint, `experiments/squad/squad_to_pskd.py` writes the harness's
+-- own features, and `experiments/squad/bert_check.py` checks both against
+-- the harness's reference implementation.
+--
+-- The network is bert.psk's, imported: its encoder, its span head and their
+-- parameters (`BertSquad`), unchanged. An import brings modules, types and
+-- constants and not functions, so the entries are written here.
+-- - The checkpoint's GELU is the erf form, as the language's `gelu` is; its
+--   LayerNorm's ε is 10⁻¹²; its head is `qa_outputs`, two logits per
+--   position.
+-- - The position table is bert.psk's `ℝ[T, D]`: the checkpoint's first T of
+--   its 512 rows, the positions a feature of T tokens reads.
+-- - The mask is additive over the keys, 0 on a real token and −10 000 on
+--   the padding: a padded key's weight after the softmax is 0 in every type,
+--   as the reference's most negative float makes it.
+import "bert.psk" as b
+
+dim B
+dim T <= 512               -- BERT's learned positions stop at 512
+
+-- A feature as MLPerf's harness hands it to the model, bert.psk's `Feature`:
+-- the token ids, the segment ids and the additive padding mask; a labeled
+-- one adds the answer's span, `ends: 2` = (start, end) as positions of the
+-- sequence. An import brings no type alias that names the importer's
+-- dimensions, so the types are written here again, as
+-- examples/experiments/margins.psk writes its own.
+type Tokens = idx[b.V][batch: B, seq: T]
+type Feature = (Tokens, idx[b.S][batch: B, seq: T], ℝ[batch: B, seq2: T])
+type LabeledFeature = (Tokens, idx[b.S][batch: B, seq: T], ℝ[batch: B, seq2: T], idx[T][batch: B, ends: 2])
+
+-- A feature's start and end logits at every position, `ends: 2`, the
+-- harness's `start_logits` and `end_logits`.
+fn squad(θ : params b.BertSquad, f : Feature) -> ℝ[batch: B, seq: T, ends: 2] =
+  let (ids, types, mask) = f
+  b.BertSquad.apply(θ, ids, types, mask)
+
+-- The fine-tuning loss, as Hugging Face's BertForQuestionAnswering and
+-- Google's run_squad.py compute it: the start logits over the positions
+-- against the answer's first position, the end logits against its last,
+-- each a cross-entropy averaged over the batch, and the mean of the two.
+fn squad_loss(θ : params b.BertSquad, f : LabeledFeature) -> ℝ[] =
+  let (ids, types, mask, answer) = f
+  let logits = b.BertSquad.apply(θ, ids, types, mask)
+  mean(cross_entropy(ein[batch, ends, seq](logits), answer))   -- seq, the class axis, last
+
+-- The fine-tuning's optimizer: AdamW, its decoupled weight decay on every
+-- parameter, as `torch.optim.AdamW` with one group applies it. No dropout:
+-- bert.psk's network has none, and a step is compared with the reference's
+-- in its evaluation mode.
+optimizer adamw {
+  lr           : f64 = 3e-5
+  betas        : (f64, f64) = (0.9, 0.999)
+  weight_decay : f64 = 0.01
+}
+
+-- Labeled SQuAD features, written by `experiments/squad/squad_to_pskd.py
+-- --labeled` (the data are not in the repository: `presk train --data
+-- FILE`). A batch of 4 features of 384 tokens.
+training run {
+  model     = b.BertSquad
+  objective = squad_loss
+  optimizer = adamw
+  data      = stream "data/squad_labeled.psk.d" |> batch(B = 4)
+  epochs    : nat = 1
+}

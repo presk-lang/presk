@@ -495,17 +495,51 @@ fn trained(rel: &str, consts: &[(String, u64)], steps: u64, r: &Realization, nat
     let (mut core, _) = presk_core::lower(&prog, &typed);
     presk_core::ad::transform(&mut core);
     let fns = prepare_training(&mut core, &prog, &typed).unwrap();
-    let opts = TrainOptions { data: None, steps: Some(steps), epochs: None, seed: 0, bits: 128, realize: r.clone(), ckpt: None, checkpoints: false };
+    let opts = TrainOptions { data: None, steps: Some(steps), epochs: None, seed: 0, bits: 128, realize: r.clone(), ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
     let out = if native { train(&mut native_backend(&core, &prog, r).unwrap(), &core, &prog, &typed, &fns, &opts, |_| {}) } else { train(&mut KernelBackend::new(&core, &prog, r), &core, &prog, &typed, &fns, &opts, |_| {}) };
     let out = out.unwrap_or_else(|e| panic!("{rel} under {}: {}", r.label(), e.message));
     (leaves(&out.theta), out.logs.iter().map(|l| l.loss.to_bits()).collect())
+}
+
+/// The course GPT, `examples/corpus/nlp/05_gpt.psk` as it is, copied into
+/// Cargo's test directory beside windows of its training run's type
+/// (`V = 92`, `T = 256`) from a fixed stream of tokens, at the path its
+/// `stream` names: the run's own file,
+/// `examples/corpus/nlp/data/civil_T256.psk.d`, is written from the Code
+/// civil by `make tutorial` and is in no checkout (D221: GitHub's jobs
+/// failed on it), and the checker binds `T` from the file. 32 windows, two
+/// batches of 16.
+fn gpt_with_windows() -> String {
+    chdir_root();
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("codes-gpt");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    let program = dir.join("05_gpt.psk");
+    std::fs::copy("examples/corpus/nlp/05_gpt.psk", &program).unwrap();
+    let (vocab, seq, n) = (92u64, 256usize, 32usize);
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    let tokens: Vec<u64> = (0..n * seq + 1)
+        .map(|_| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (x >> 33) % vocab
+        })
+        .collect();
+    let (ty, layout, samples) = presk_data::lm_windows(&tokens, vocab, seq, seq).unwrap();
+    assert_eq!(samples.len(), n);
+    presk_data::write(&dir.join("data/civil_T256.psk.d"), &ty, &layout, &samples).unwrap();
+    program.to_str().unwrap().to_string()
 }
 
 #[test]
 fn training_in_either_format_is_the_emulation_s_bits_natively() {
     let none: Vec<(String, u64)> = Vec::new();
     let gpt = vec![("D".to_string(), 16), ("H".to_string(), 2), ("L".to_string(), 1)];
-    for (rel, consts, steps) in [("examples/tutorial/07_train.psk", &none, 20), ("examples/tests/train/mlp_regression.psk", &none, 20), ("examples/tests/train/dropout_reg.psk", &none, 20), ("examples/corpus/nlp/05_gpt.psk", &gpt, 1)] {
+    let gpt_file = gpt_with_windows();
+    for (rel, consts, steps) in [
+        ("examples/tutorial/07_train.psk", &none, 20),
+        ("examples/tests/train/mlp_regression.psk", &none, 20),
+        ("examples/tests/train/dropout_reg.psk", &none, 20),
+        (gpt_file.as_str(), &gpt, 1),
+    ] {
         for d in [Dtype::F16, Dtype::E8M15] {
             let r = Realization::uniform(d);
             let (emulated, native) = (trained(rel, consts, steps, &r, false), trained(rel, consts, steps, &r, true));

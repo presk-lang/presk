@@ -1,0 +1,12 @@
+-- E1004: a call that does not satisfy a static assertion of the callee's
+-- file (plan 0.19.0 step 1, D222). `H ≥ 3` is a fact of this file, assumed
+-- in `conv` and an obligation at each call that gives `H` another value:
+-- the first call gives it 7, the second 2.
+dim H
+static assert H >= 3
+
+fn conv(x : ℝ[h: H]) -> ℝ[h: H - 2, k: 3] = window(axis h, k: 3, x)
+
+fn wide(y : ℝ[h: 7]) -> ℝ[h: 5, k: 3] = conv(y)
+
+fn narrow(y : ℝ[h: 2]) -> ℝ[h: 0, k: 3] = conv(y)

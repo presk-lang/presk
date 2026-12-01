@@ -336,6 +336,24 @@ fn primitives_conform() {
         (PrimOp::Slice { axis: "seq".into(), lo: presk_types::dim::DimExpr::nat(0), hi: presk_types::dim::DimExpr::nat(3) }, vec![ids.clone()]),
         (PrimOp::SliceVjp { axis: "seq".into(), lo: presk_types::dim::DimExpr::nat(1), hi: presk_types::dim::DimExpr::nat(3) }, vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("model"), 4)], 16)]),
         (PrimOp::Concat { axis: "seq".into() }, vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("model"), 4)], 17)]),
+        // plan 0.19.0 step 1 (D222): a window, strided and padded on both
+        // sides, one dilated and padded after the axis alone, and the
+        // overlap-add, its adjoint.
+        (PrimOp::Window(win("seq", "k", 2, 2, 1, (1, 1))), vec![sm.clone()]),
+        (PrimOp::Window(win("model", "k", 3, 1, 2, (0, 1))), vec![sm.clone()]),
+        (PrimOp::WindowVjp(win("seq", "k", 2, 2, 1, (1, 1))), vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 2), ax(Some("k"), 2), ax(Some("model"), 4)], 18)]),
+        (PrimOp::WindowVjp(win("model", "k", 2, 1, 1, (1, 1))), vec![sm.clone(), real(vec![ax(Some("batch"), 2), ax(Some("seq"), 3), ax(Some("model"), 5), ax(Some("k"), 2)], 19)]),
+        // plan 0.19.0 step 2 (D223): a max and a min over an axis, plain
+        // and over a mask, the indicators of their positions, `repeat`, and
+        // a mask's window, `false` in its padding. The mask's rows along
+        // `model` each allow a position.
+        (PrimOp::MaxAxis { axis: "model".into() }, vec![sm.clone()]),
+        (PrimOp::MinAxis { axis: "seq".into() }, vec![sm.clone()]),
+        (PrimOp::MaxAxis { axis: "model".into() }, vec![sm.clone(), idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
+        (PrimOp::MaxIndicator { axis: "seq".into() }, vec![sm.clone()]),
+        (PrimOp::MinIndicator { axis: "model".into() }, vec![sm.clone(), idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
+        (PrimOp::Repeat { axis: "seq".into(), n: 2 }, vec![sm.clone()]),
+        (PrimOp::Window(win("seq", "k", 2, 1, 1, (1, 0))), vec![idx(vec![ax(Some("seq"), 3), ax(Some("model"), 4)], 2, 1)]),
         (PrimOp::SplitHeads { h: 2, hd: 2 }, vec![sm.clone()]),
         (PrimOp::MergeHeads { h: 2, hd: 2 }, vec![q.clone()]),
         (PrimOp::SumTo, vec![x.clone(), row.clone()]),
@@ -354,6 +372,31 @@ fn primitives_conform() {
             worst(&reference, &got, a, &op.name(), &mut w);
             assert!(w.0 <= eps, "{} ({realize:?}): gap {:.3e} > {eps:.3e} at {}", op.name(), w.0, w.1);
         }
+    }
+}
+
+/// A max over an axis whose mask empties a row (D223): the interpreter
+/// stops, as on a masked softmax's empty row, and the kernels give `0` and
+/// an indicator of zeros along it, as the masked softmax gives its zeros.
+#[test]
+fn a_mask_that_empties_a_row_gives_zero_on_the_kernels() {
+    use presk_core::PrimOp;
+    use presk_interp::value::{Axis as IAxis, Value as IValue};
+    let (prog, core) = prepare("examples/spec/mlp/mlp.psk", &[]);
+    let mut interp: Interp<Float> = Interp::new(&core, &prog, 256);
+    let ax = |n: &str, len: usize| IAxis { name: Some(n.into()), len };
+    let x = IValue::Real(presk_interp::Tensor { axes: vec![ax("seq", 2), ax("model", 3)], data: (0..6).map(|i| Float::with_val(256, i as f64 - 2.5)).collect() });
+    // Row 0 allows positions 0 and 2; row 1 none.
+    let m = IValue::Idx { bound: 2, t: presk_interp::Tensor { axes: vec![ax("seq", 2), ax("model", 3)], data: vec![1, 0, 1, 0, 0, 0].into() } };
+    let r = Realization::uniform(Dtype::F64);
+    let mut backend = KernelBackend::new(&core, &prog, &r);
+    let args: Vec<Value> = [&x, &m].iter().map(|v| Value::from_interp(v).unwrap().realize(r.default)).collect();
+    for (op, want) in [(PrimOp::MaxAxis { axis: "model".into() }, vec![-0.5, 0.0]), (PrimOp::MaxIndicator { axis: "model".into() }, vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0])] {
+        let e = interp.prim_public(&op, &[x.clone(), m.clone()]).err().expect("the interpreter stops");
+        assert!(e.message.contains("the mask allows no position of a row along `model`"), "{}", e.message);
+        let got = backend.prim(&op, &args, &presk_types::ty::Ty::Nat, &Default::default()).unwrap();
+        let Value::Real(t) = got else { panic!("{}: not a real tensor", op.name()) };
+        assert_eq!(t.data.to_f64(), want, "{}", op.name());
     }
 }
 
@@ -419,4 +462,11 @@ fn bits_of(v: &Value) -> Vec<u64> {
         Value::Record(xs) => xs.iter().flat_map(|(_, x)| bits_of(x)).collect(),
         _ => vec![],
     }
+}
+
+/// A window of numbers (D222): `axis`, the new axis `off` of `k`, the
+/// stride, the dilation and the padding.
+fn win(axis: &str, off: &str, k: u64, stride: u64, dilation: u64, pad: (u64, u64)) -> presk_core::ir::Window {
+    use presk_types::dim::DimExpr;
+    presk_core::ir::Window { axis: axis.into(), off: off.into(), k: DimExpr::nat(k), stride, dilation, pad: (DimExpr::nat(pad.0), DimExpr::nat(pad.1)) }
 }

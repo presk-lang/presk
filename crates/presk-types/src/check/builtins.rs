@@ -10,7 +10,7 @@ use crate::ty::{Axis, Shape, Ty};
 const ELEMENTWISE: &[&str] = &["gelu", "relu", "exp", "tanh", "sqrt", "abs", "log", "sigmoid", "sin", "cos"];
 const NOT_IMPLEMENTED: &[&str] = &["vjp", "jvp"];
 const ALL: &[&str] = &[
-    "mean", "sum", "softmax", "embed", "one_hot", "merge", "split", "dropout", "split_key", "cross_entropy", "argmax", "sample", "real", "split_heads", "merge_heads", "positions", "causal_mask", "grad", "matmul", "concat", "max", "min", "clamp",
+    "mean", "sum", "softmax", "embed", "one_hot", "merge", "split", "dropout", "split_key", "cross_entropy", "argmax", "sample", "real", "split_heads", "merge_heads", "positions", "causal_mask", "grad", "matmul", "concat", "max", "min", "clamp", "window", "max_pool", "repeat", "batch_norm",
 ];
 
 impl Checker<'_> {
@@ -115,6 +115,400 @@ impl Checker<'_> {
         Some(Ty::Real(out))
     }
 
+    /// `window(axis a, off: K, stride = s, dilation = d, pad = (p0, p1), x)`
+    /// (plan 0.19.0 §3.1, question 88, D222). `K` and the padding are
+    /// dimensions, `K ≥ 1`; the stride and the dilation positive constants,
+    /// so that the length is a floor by a constant and the access `s·i +
+    /// d·k − p0` is affine. The new axis follows `a`. A window with no
+    /// position, `N + p0 + p1 < d·(K − 1) + 1`, is refused (`E2017`) when
+    /// its length is a constant; when it depends on the dimensions, an
+    /// entry is refused at the dimensions where it has none (`E7003`), as
+    /// `mean` over an axis of length 0 is.
+    pub(crate) fn window(&mut self, args: &[presk_syntax::ast::Arg], span: Span, env: &mut Env) -> Option<Ty> {
+        self.window_like("window", args, span, env)
+    }
+
+    /// `max_pool(axis a, off: K, stride = s, dilation = d, pad = (p0, p1),
+    /// x)` (plan 0.19.0 §3.2, D223): the max over each window of `x`'s axis
+    /// `a`, of the positions it reads inside the axis, the padding read as
+    /// no value. It is `max(axis off, window(…, x), where = window(…, m))`,
+    /// `m` a mask of `true` over the axis, and every position of the window
+    /// must read an element of the axis (`E2018`).
+    pub(crate) fn max_pool(&mut self, args: &[presk_syntax::ast::Arg], span: Span, env: &mut Env) -> Option<Ty> {
+        self.window_like("max_pool", args, span, env)
+    }
+
+    fn window_like(&mut self, name: &str, args: &[presk_syntax::ast::Arg], span: Span, env: &mut Env) -> Option<Ty> {
+        use presk_syntax::ast::{Arg, Expr};
+        let usage = format!("`{name}` takes `(axis A, OFF: K, stride = S, dilation = D, pad = (P0, P1), tensor)`, the three named arguments optional");
+        let usage = usage.as_str();
+        let (mut axis, mut off, mut x) = (None, None, None);
+        let (mut stride, mut dilation, mut pad) = (1u64, 1u64, (DimExpr::nat(0), DimExpr::nat(0)));
+        let mut seen: Vec<&str> = Vec::new();
+        for a in args {
+            match a {
+                Arg::Axis(id) if axis.is_none() => axis = Some((id.name.clone(), id.span)),
+                Arg::NamedAxis { name, value } if off.is_none() => {
+                    let Some(k) = self.dim_of_expr(value, env) else {
+                        self.error(Diagnostic::error("E2001", "not a dimension").label(value.span(), "expected a constant or a dimension in scope"));
+                        return None;
+                    };
+                    off = Some((name.name.clone(), k, name.span.to(value.span())));
+                }
+                Arg::Named { name, value } if ["stride", "dilation", "pad"].contains(&name.name.as_str()) && !seen.contains(&name.name.as_str()) => {
+                    seen.push(match name.name.as_str() {
+                        "stride" => "stride",
+                        "dilation" => "dilation",
+                        _ => "pad",
+                    });
+                    if name.name == "pad" {
+                        let Expr::Tuple { elems, .. } = value else {
+                            self.error(Diagnostic::error("E2004", "`pad` is a pair `(before, after)`").label(value.span(), "not a pair of dimensions").help("`pad = (1, 1)` pads one element before the axis and one after it"));
+                            return None;
+                        };
+                        let [p0, p1] = elems.as_slice() else {
+                            self.error(Diagnostic::error("E2004", "`pad` is a pair `(before, after)`").label(value.span(), format!("{} elements", elems.len())));
+                            return None;
+                        };
+                        let mut both = Vec::new();
+                        for p in [p0, p1] {
+                            let Some(d) = self.dim_of_expr(p, env) else {
+                                self.error(Diagnostic::error("E2001", "not a dimension").label(p.span(), "expected a constant or a dimension in scope"));
+                                return None;
+                            };
+                            if !self.at_least(&d, 0, p.span(), "a padding") {
+                                return None;
+                            }
+                            both.push(d);
+                        }
+                        pad = (both[0].clone(), both[1].clone());
+                    } else {
+                        let n = self.dim_of_expr(value, env).and_then(|d| d.as_nat()).filter(|n| *n > 0);
+                        let Some(n) = n else {
+                            self.error(
+                                Diagnostic::error("E1007", format!("the `{}` of a window must be a positive constant", name.name))
+                                    .label(value.span(), "not a positive constant")
+                                    .note("the window's length is a floor by its stride, and its access `s·i + d·k − p0` multiplies the positions by the stride and the dilation: both are literals or `const`s"),
+                            );
+                            return None;
+                        };
+                        if name.name == "stride" { stride = n } else { dilation = n }
+                    }
+                }
+                Arg::Pos(e) if x.is_none() => x = Some((self.expr(e, env)?, e.span())),
+                other => {
+                    let s = match other {
+                        Arg::Pos(e) => e.span(),
+                        Arg::Named { name, value } | Arg::NamedAxis { name, value } => name.span.to(value.span()),
+                        Arg::Axis(id) => id.span,
+                    };
+                    self.error(Diagnostic::error("E2004", format!("unexpected argument of `{name}`")).label(s, format!("not an argument `{name}` takes here")).note(usage));
+                    return None;
+                }
+            }
+        }
+        let (Some((a, aspan)), Some((off, k, kspan)), Some((x, xs))) = (axis, off, x) else {
+            self.error(Diagnostic::error("E2004", format!("`{name}` needs an axis, the new axis with its length, and a tensor")).label(span, "wrong arguments").note(usage));
+            return None;
+        };
+        if !self.at_least(&k, 1, kspan, "a window's length") {
+            return None;
+        }
+        // A mask's window is a mask, `false` in the padding (D223, question
+        // 88); a pool's operand is real.
+        let (sh, mask) = match self.zonk(&x) {
+            Ty::Truth(sh) if name == "window" => (sh, true),
+            _ => (self.real_arg(name, &x, xs)?, false),
+        };
+        let sh = self.resolve_shape(&sh);
+        let Some(p) = sh.axes.iter().position(|ax| ax.name.as_deref() == Some(a.as_str())) else {
+            self.no_axis(&a, &sh, aspan);
+            return None;
+        };
+        if sh.axes.iter().any(|ax| ax.name.as_deref() == Some(off.as_str())) {
+            let n = self.prog.names();
+            self.error(Diagnostic::error("E2003", format!("the window's new axis `{off}` is already an axis of the tensor")).label(kspan, format!("the tensor has shape `{}`", sh.display(&n))).help("name the window's axis apart from the tensor's"));
+            return None;
+        }
+        let w = super::Window { axis: a.clone(), off: off.clone(), k: k.clone(), stride, dilation, pad };
+        let n = sh.axes[p].len.clone();
+        // The facts entail that the window has a position, d·(K − 1) + 1 ≤
+        // N + p0 + p1; where N is symbolic, a program states it by a static
+        // assertion (D222; until then such a window was refused at the run's
+        // dimensions, E7003).
+        let spans = k.sub(&DimExpr::nat(1)).scale(&crate::dim::rat(dilation as i64)).add(&DimExpr::nat(1));
+        let padded = n.add(&w.pad.0).add(&w.pad.1);
+        let goal = crate::presburger::Constraint::Le(self.resolve_dim(&spans), self.resolve_dim(&padded));
+        let why = match crate::presburger::entails(&self.prog.facts, &goal) {
+            crate::presburger::Validity::Valid => None,
+            crate::presburger::Validity::Invalid(wit) if !wit.is_empty() => Some(format!(", which fails for {}", crate::presburger::display_assignment(&wit, &goal, &|v| self.prog.dim_name(v)))),
+            crate::presburger::Validity::Invalid(_) => Some(String::new()),
+            crate::presburger::Validity::Unknown => Some(", which the facts do not entail".into()),
+        };
+        if let Some(why) = why {
+            let (sn, sk) = (self.show_dim(&n), self.show_dim(&k));
+            let mut d = Diagnostic::error("E2017", format!("the window has no position: `{off}: {sk}` does not fit in an axis of length `{sn}`"))
+                .label(span, format!("the dilated window spans {}, the padded axis {}{why}", self.show_dim(&spans), self.show_dim(&padded)))
+                .note("a window has a position when N + p0 + p1 ≥ d·(K − 1) + 1");
+            let n = self.resolve_dim(&n);
+            if !n.coeffs.is_empty() && n.floors.is_empty() {
+                let need = self.resolve_dim(&spans.sub(&w.pad.0).sub(&w.pad.1));
+                // A module's type parameter is stated in the module (D224).
+                let tps = self.fn_id.and_then(|f| self.prog.function(f).owner).map(|m| self.prog.module(m).typarams.clone()).unwrap_or_default();
+                let place = if n.vars().any(|v| tps.contains(&v)) { "in the module" } else { "before the function" };
+                d = d.help(format!("state it {place}: `static assert {} >= {}`", self.show_dim(&n), self.show_dim(&need)));
+            }
+            self.error(d);
+            return None;
+        }
+        self.typed.axis_pos.insert(aspan, p);
+        let mut out = sh.clone();
+        let len = self.resolve_dim(&w.len(&n));
+        out.axes[p] = Axis { name: Some(a.clone()), len: len.clone() };
+        out.axes.insert(p + 1, Axis { name: Some(off.clone()), len: k.clone() });
+        if name == "max_pool" {
+            if !self.pool_reads(&w, &n, &len, span) {
+                return None;
+            }
+            let one = |axes: Vec<Axis>| Ty::Truth(Shape { prefix: None, axes });
+            let pool = super::Pool {
+                windowed: Ty::Real(out.clone()),
+                mask: one(vec![Axis { name: Some(a.clone()), len: self.resolve_dim(&n) }]),
+                mask_windowed: one(vec![Axis { name: Some(a), len }, Axis { name: Some(off), len: k }]),
+            };
+            self.typed.pools.insert(span, pool);
+            self.typed.windows.insert(span, w);
+            out.axes.remove(p + 1);
+            return Some(Ty::Real(out));
+        }
+        self.typed.windows.insert(span, w);
+        Some(if mask { Ty::Truth(out) } else { Ty::Real(out) })
+    }
+
+    /// Every position of a pool's window reads an element of the axis (D223,
+    /// `E2018`): position `i` reads `s·i + d·k − p0` for `k` in `0..K`.
+    /// With numbers, each position is tried; with dimensions, the facts
+    /// must entail that the first position reaches the axis, `p0 ≤ d·(K −
+    /// 1)`, that the last starts inside it, `s·(N′ − 1) − p0 ≤ N − 1`, and,
+    /// for a dilation `d > 1`, `d ≤ N`, under which a window that straddles
+    /// the axis cannot step over it.
+    fn pool_reads(&mut self, w: &super::Window, n: &DimExpr, len: &DimExpr, span: Span) -> bool {
+        use crate::presburger::{Constraint, Validity, display_assignment, entails};
+        let (s, d) = (w.stride as i128, w.dilation as i128);
+        let numbers = [n, &w.k, &w.pad.0, &w.pad.1, len].map(|e| self.resolve_dim(e).as_nat().map(|v| v as i128));
+        let note = "a pool's padding holds no value: the max is over the positions its window reads inside the axis, and a window of padding alone has none";
+        if let [Some(nn), Some(k), Some(p0), _, Some(l)] = numbers {
+            for i in 0..l {
+                let reads: Vec<i128> = (0..k).map(|q| s * i + d * q - p0).collect();
+                if reads.iter().all(|j| *j < 0 || *j >= nn) {
+                    let shown: Vec<String> = reads.iter().map(|j| j.to_string()).collect();
+                    self.error(
+                        Diagnostic::error("E2018", format!("position {i} of the pool along `{}` reads only padding", w.axis))
+                            .label(span, format!("it reads {} of an axis of length {nn}", shown.join(", ")))
+                            .note(note)
+                            .help(format!("pad by at most d·(K − 1) = {} on each side", d * (k - 1))),
+                    );
+                    return false;
+                }
+            }
+            return true;
+        }
+        let reach = w.k.sub(&DimExpr::nat(1)).scale(&crate::dim::rat(w.dilation as i64));
+        let last = len.sub(&DimExpr::nat(1)).scale(&crate::dim::rat(w.stride as i64));
+        let mut goals = vec![
+            ("the first position reaches the axis", Constraint::Le(self.resolve_dim(&w.pad.0), self.resolve_dim(&reach))),
+            ("the last position starts inside the axis", Constraint::Le(self.resolve_dim(&last), self.resolve_dim(&n.add(&w.pad.0).sub(&DimExpr::nat(1))))),
+        ];
+        if w.dilation > 1 {
+            goals.push(("the axis is at least as long as the dilation", Constraint::Le(DimExpr::nat(w.dilation), self.resolve_dim(n))));
+        }
+        for (what, goal) in goals {
+            let why = match entails(&self.prog.facts, &goal) {
+                Validity::Valid => continue,
+                Validity::Invalid(wit) if !wit.is_empty() => format!("fails for {}", display_assignment(&wit, &goal, &|v| self.prog.dim_name(v))),
+                Validity::Invalid(_) => "is false".into(),
+                Validity::Unknown => "is not entailed by the facts".into(),
+            };
+            self.error(Diagnostic::error("E2018", format!("a position of the pool along `{}` may read only padding", w.axis)).label(span, format!("{what}: `{}` {why}", goal.display(&|v| self.prog.dim_name(v)))).note(note));
+            return false;
+        }
+        true
+    }
+
+    /// `repeat(axis a, n, x)` (plan 0.19.0 §3.3, D223): axis `a`, of length
+    /// `N`, read as an axis of length `n·N`, element `j` being `x[a: ⌊j /
+    /// n⌋]`; `n` a positive constant, as a window's stride is (D222).
+    pub(crate) fn repeat(&mut self, args: &[presk_syntax::ast::Arg], span: Span, env: &mut Env) -> Option<Ty> {
+        use presk_syntax::ast::Arg;
+        let usage = "`repeat` takes `(axis A, N, tensor)`, `N` a positive constant";
+        let [Arg::Axis(id), Arg::Pos(ne), Arg::Pos(xe)] = args else {
+            self.error(Diagnostic::error("E2004", "wrong arguments of `repeat`").label(span, "wrong arguments").note(usage));
+            return None;
+        };
+        let Some(n) = self.dim_of_expr(ne, env).and_then(|d| d.as_nat()).filter(|n| *n > 0) else {
+            self.error(
+                Diagnostic::error("E1007", "the count of `repeat` must be a positive constant")
+                    .label(ne.span(), "not a positive constant")
+                    .note("the repeated axis's length is the count times the axis's, and its element `j` reads `⌊j / n⌋`: the count is a literal or a `const`"),
+            );
+            return None;
+        };
+        let x = self.expr(xe, env)?;
+        let sh = self.real_arg("repeat", &x, xe.span())?;
+        let sh = self.resolve_shape(&sh);
+        let Some(p) = sh.axes.iter().position(|ax| ax.name.as_deref() == Some(id.name.as_str())) else {
+            self.no_axis(&id.name, &sh, id.span);
+            return None;
+        };
+        self.typed.axis_pos.insert(id.span, p);
+        self.typed.repeats.insert(span, n);
+        let mut out = sh;
+        out.axes[p].len = out.axes[p].len.scale(&crate::dim::rat(n as i64));
+        Some(Ty::Real(out))
+    }
+
+    /// `batch_norm(axis c, x, weight, bias, mean, var, momentum = m, eps =
+    /// e)` (plan 0.19.0 §3.4, step 3, D224), PyTorch's `F.batch_norm` over
+    /// the channel axis `c` of `x`, whose every other axis it normalizes
+    /// over. `weight`, `bias`, `mean` and `var` are vectors of the axis `c`
+    /// by name; `mean` and `var` are states of the module of the function
+    /// (`E2019`), which a training run's evaluation reads and updates and
+    /// every other evaluation reads. `m` (0.1) and `e` (1e-5) are decimal
+    /// constants, `0 ≤ m ≤ 1` and `e > 0`. The result has `x`'s type.
+    pub(crate) fn batch_norm(&mut self, args: &[presk_syntax::ast::Arg], span: Span, env: &mut Env) -> Option<Ty> {
+        use presk_syntax::ast::{Arg, Expr, Lit};
+        let usage = "`batch_norm` takes `(axis C, x, weight, bias, mean, var, momentum = m, eps = e)`, `mean` and `var` states of the module";
+        let pos: Vec<&Expr> = args.iter().filter_map(|a| if let Arg::Pos(e) = a { Some(e) } else { None }).collect();
+        let axis = args.iter().find_map(|a| if let Arg::Axis(id) = a { Some(id) } else { None });
+        let (Some(id), [xe, we, be, me, ve]) = (axis, &pos[..]) else {
+            self.error(Diagnostic::error("E2004", "wrong arguments of `batch_norm`").label(span, "wrong arguments").note(usage));
+            return None;
+        };
+        let mut consts = [("momentum", "0.1".to_string()), ("eps", "1e-5".to_string())];
+        for a in args {
+            match a {
+                Arg::Pos(_) | Arg::Axis(_) => {}
+                Arg::Named { name, value } if consts.iter().any(|(k, _)| *k == name.name) => {
+                    let text = match value {
+                        Expr::Lit { lit: Lit::Float(f) | Lit::Nat(f), .. } => f.clone(),
+                        _ => {
+                            self.error(Diagnostic::error("E2004", format!("`{}` of `batch_norm` must be a decimal constant", name.name)).label(value.span(), "not a literal").note(usage));
+                            return None;
+                        }
+                    };
+                    let v: f64 = text.parse().unwrap_or(f64::NAN);
+                    let ok = if name.name == "momentum" { (0.0..=1.0).contains(&v) } else { v > 0.0 };
+                    if !ok {
+                        let want = if name.name == "momentum" { "between 0 and 1" } else { "positive" };
+                        self.error(Diagnostic::error("E2004", format!("`{}` of `batch_norm` must be {want}", name.name)).label(value.span(), format!("`{text}`")));
+                        return None;
+                    }
+                    consts.iter_mut().find(|(k, _)| *k == name.name).unwrap().1 = text;
+                }
+                Arg::Named { name, .. } | Arg::NamedAxis { name, .. } => {
+                    self.error(Diagnostic::error("E2004", format!("`batch_norm` has no argument `{}`", name.name)).label(name.span, "unknown argument").note(usage));
+                    return None;
+                }
+            }
+        }
+        // The two statistics: states of this function's module, by name.
+        let owner = self.fn_id.and_then(|f| self.prog.function(f).owner);
+        let mut names = Vec::new();
+        for (e, what) in [(me, "mean"), (ve, "variance")] {
+            let state = match (e, owner) {
+                (Expr::Var { path }, Some(mid)) if path.segs.len() == 1 && env.is_member(&path.segs[0].name) => self.prog.module(mid).params.iter().find(|p| p.name == path.segs[0].name && p.state).map(|p| p.name.clone()),
+                _ => None,
+            };
+            let Some(state) = state else {
+                self.error(
+                    Diagnostic::error("E2019", format!("the running {what} of `batch_norm` must be a `state` of its module"))
+                        .label(e.span(), "not a state of the module")
+                        .note("a training run updates the running statistics where `batch_norm` reads them: they are leaves of the module's tree that the gradient does not reach and no optimizer updates")
+                        .help("declare them in the module, `state run_mean : ℝ[ch: C] init = zeros` and `state run_var : ℝ[ch: C] init = ones`, and name them here"),
+                );
+                return None;
+            };
+            names.push(state);
+        }
+        let x = self.expr(xe, env)?;
+        let sh = self.real_arg("batch_norm", &x, xe.span())?;
+        let sh = self.resolve_shape(&sh);
+        if sh.prefix.is_some() || sh.axes.iter().any(|a| a.name.is_none()) {
+            let n = self.prog.names();
+            let shown = sh.display(&n);
+            self.error(
+                Diagnostic::error("E2002", "`batch_norm` normalizes over every axis of its operand but the channel's: each needs a name")
+                    .label(xe.span(), format!("this operand has shape `{shown}`"))
+                    .help("give the operand a closed shape with named axes, `ℝ[batch: B, ch: C, h: H, w: W]`"),
+            );
+            return None;
+        }
+        let Some(p) = sh.axes.iter().position(|ax| ax.name.as_deref() == Some(id.name.as_str())) else {
+            self.no_axis(&id.name, &sh, id.span);
+            return None;
+        };
+        self.typed.axis_pos.insert(id.span, p);
+        let vec = Shape { prefix: None, axes: vec![sh.axes[p].clone()] };
+        for (e, what) in [(we, "weight"), (be, "bias"), (me, "mean"), (ve, "variance")] {
+            let t = self.expr(e, env)?;
+            let vs = self.real_arg("batch_norm", &t, e.span())?;
+            let vs = self.resolve_shape(&vs);
+            let named = vs.prefix.is_none() && vs.axes.len() == 1 && vs.axes[0].name.as_deref() == Some(id.name.as_str());
+            if !named || !self.unify_shape(&vec, &vs, e.span()) {
+                let n = self.prog.names();
+                let (want, got) = (vec.display(&n), vs.display(&n));
+                if !named {
+                    self.error(
+                        Diagnostic::error("E2003", format!("the {what} of `batch_norm` must be `ℝ{want}`, found `ℝ{got}`"))
+                            .label(e.span(), "not a vector of the channel axis by name")
+                            .note("the vector broadcasts into the operand by the axis's name, wherever the axis is"),
+                    );
+                }
+                return None;
+            }
+        }
+        let reduced: Vec<Axis> = sh.axes.iter().enumerate().filter(|(i, _)| *i != p).map(|(_, a)| a.clone()).collect();
+        let [(_, momentum), (_, eps)] = consts;
+        self.typed.batch_norms.insert(span, super::BatchNorm { axis: id.name.clone(), reduced, mean: names[0].clone(), var: names[1].clone(), momentum, eps });
+        Some(Ty::Real(sh))
+    }
+
+    /// `d ≥ m` for every value of the dimensions, or an error.
+    fn at_least(&mut self, d: &DimExpr, m: u64, span: Span, what: &str) -> bool {
+        use crate::presburger::{Constraint, Validity, display_assignment, entails};
+        let d = self.resolve_dim(d);
+        let goal = Constraint::Le(DimExpr::nat(m), d.clone());
+        match entails(&self.prog.facts, &goal) {
+            Validity::Valid => true,
+            other => {
+                let why = match other {
+                    Validity::Invalid(w) if !w.is_empty() => format!("fails for {}", display_assignment(&w, &goal, &|v| self.prog.dim_name(v))),
+                    Validity::Invalid(_) => "is false".into(),
+                    _ => "cannot be proved".into(),
+                };
+                let sd = self.show_dim(&d);
+                self.error(Diagnostic::error("E2017", format!("{what} must be at least {m}")).label(span, format!("`{m} ≤ {sd}` {why}")));
+                false
+            }
+        }
+    }
+
+    /// A mask `where = m` of `name` over a tensor of shape `sh`: a tensor of
+    /// truth values that broadcasts into it without widening it.
+    fn mask_into(&mut self, name: &str, sh: &Shape, m: &Ty, ms: Span) -> Option<()> {
+        let Ty::Truth(msh) = self.zonk(m) else {
+            let st = self.show(m);
+            self.error(
+                Diagnostic::error("E2002", format!("the mask of `{name}` must be a tensor of truth values `bool[…]`, found `{st}`"))
+                    .label(ms, "not a mask")
+                    .note("`where = m` keeps the positions where `m` is true; a real mask added to the scores is no longer a mask"),
+            );
+            return None;
+        };
+        let joined = self.broadcast(sh, &msh, ms)?;
+        self.unify_shape(&joined, sh, ms).then_some(())
+    }
+
     fn builtin_inner(&mut self, name: &str, args: &[TArg], span: Span) -> Option<Ty> {
         if ELEMENTWISE.contains(&name) {
             return self.one_tensor(name, args, span).map(|(t, _)| t);
@@ -124,6 +518,24 @@ impl Checker<'_> {
             return None;
         }
         match name {
+            // `max(axis a, x)`, `min(axis a, x)`, with a mask `where = m` as
+            // `softmax`'s (plan 0.19.0 §3.2, D223): axis `a` removed.
+            "max" | "min" if matches!(args.first(), Some(TArg::Axis(..))) => {
+                let (plain, mask) = match args {
+                    [_, _] => (args, None),
+                    [_, _, TArg::Named(n, m, ms)] if n == "where" => (&args[..2], Some((m, *ms))),
+                    _ => {
+                        self.error(Diagnostic::error("E2004", format!("`{name}` over an axis takes `(axis NAME, tensor)` or `(axis NAME, tensor, where = mask)`")).label(span, "wrong arguments"));
+                        return None;
+                    }
+                };
+                let (mut sh, pos) = self.axis_and_tensor(name, plain, span)?;
+                if let Some((m, ms)) = mask {
+                    self.mask_into(name, &sh, m, ms)?;
+                }
+                sh.axes.remove(pos);
+                Some(Ty::Real(sh))
+            }
             "max" | "min" => {
                 let [TArg::Pos(x, xs), TArg::Pos(y, ys)] = args else {
                     self.error(Diagnostic::error("E2004", format!("`{name}` takes two tensors")).label(span, "wrong arguments"));
@@ -168,20 +580,7 @@ impl Checker<'_> {
                 };
                 let (sh, _) = self.axis_and_tensor(name, plain, span)?;
                 if let Some((m, ms)) = mask {
-                    let Ty::Truth(msh) = self.zonk(m) else {
-                        let st = self.show(m);
-                        self.error(
-                            Diagnostic::error("E2002", format!("the mask of `softmax` must be a tensor of truth values `bool[…]`, found `{st}`"))
-                                .label(ms, "not a mask")
-                                .note("`where = m` keeps the positions where `m` is true; a real mask added to the scores is no longer a mask"),
-                        );
-                        return None;
-                    };
-                    // The mask broadcasts into the scores without widening them.
-                    let joined = self.broadcast(&sh, &msh, ms)?;
-                    if !self.unify_shape(&joined, &sh, ms) {
-                        return None;
-                    }
+                    self.mask_into(name, &sh, m, ms)?;
                 }
                 Some(Ty::Real(sh))
             }

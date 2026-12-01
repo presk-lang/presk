@@ -17,7 +17,14 @@ impl Checker<'_> {
         let training = u.training.clone();
         let inference = u.inference.clone();
         for (name, items) in &optimizers {
-            self.block("optimizer", &format!("optimizer {name}"), items, &OPTIMIZER, &[]);
+            // The block's name is the algorithm (question 30): `sgd`'s own
+            // fields (plan 0.19.0 step 3, question 91, D224), `adamw`'s for
+            // any other name, which the training run refuses.
+            let schema: &[(&str, Form)] = if name == "sgd" { &SGD } else { &OPTIMIZER };
+            self.block("optimizer", &format!("optimizer {name}"), items, schema, &[]);
+            if name == "sgd" {
+                self.sgd_fields(items);
+            }
         }
         for (items, span) in &training {
             let model = self.block("training run", "training run", items, &TRAINING, &["model", "objective", "optimizer"]);
@@ -65,7 +72,8 @@ impl Checker<'_> {
                         // The declared type must agree with the schema's scalar form.
                         let ok = matches!((form, t), (Form::F64, presk_syntax::ast::Ty::Named { path, .. }) if path.is_single("f64"))
                             || matches!((form, t), (Form::Nat, presk_syntax::ast::Ty::Named { path, .. }) if path.is_single("nat"))
-                            || matches!((form, t), (Form::F64Pair, presk_syntax::ast::Ty::Tuple { elems, .. }) if elems.len() == 2);
+                            || matches!((form, t), (Form::F64Pair, presk_syntax::ast::Ty::Tuple { elems, .. }) if elems.len() == 2)
+                            || matches!((form, t), (Form::Bool, presk_syntax::ast::Ty::Named { path, .. }) if path.is_single("bool"));
                         if !ok {
                             self.error(Diagnostic::error("E2010", format!("field `{}` has type {}", name.name, form.describe())).label(t.span(), "declared type does not match"));
                         }
@@ -93,6 +101,39 @@ impl Checker<'_> {
         model
     }
 
+    /// `sgd`'s values: a momentum in `[0, 1)`, a weight decay that is not
+    /// negative, and `nesterov = true` only with a momentum, as
+    /// `torch.optim.SGD` requires.
+    fn sgd_fields(&mut self, items: &[ConfigItem]) {
+        let mut momentum = 0.0;
+        let mut nesterov = None;
+        for item in items {
+            let ConfigItem::Field { name, value, .. } = item else { continue };
+            let num = match value {
+                Expr::Lit { lit: Lit::Float(f) | Lit::Nat(f), .. } => f.parse::<f64>().ok(),
+                _ => None,
+            };
+            match (name.name.as_str(), num) {
+                ("momentum", Some(m)) => {
+                    momentum = m;
+                    if !(0.0..1.0).contains(&m) {
+                        self.error(Diagnostic::error("E2010", "`momentum` of `optimizer sgd` must be in [0, 1)").label(value.span(), format!("{m}")));
+                    }
+                }
+                ("weight_decay", Some(l)) if l < 0.0 => {
+                    self.error(Diagnostic::error("E2010", "`weight_decay` of `optimizer sgd` must not be negative").label(value.span(), format!("{l}")));
+                }
+                ("nesterov", _) if matches!(value, Expr::Var { path } if path.is_single("true")) => nesterov = Some(value.span()),
+                _ => {}
+            }
+        }
+        if let Some(span) = nesterov
+            && momentum == 0.0
+        {
+            self.error(Diagnostic::error("E2010", "`nesterov = true` needs a `momentum`").label(span, "Nesterov's step reads the momentum buffer").help("give the block `momentum : f64 = 0.9`, or leave `nesterov` out"));
+        }
+    }
+
     /// Match a value against a form; returns the module for `Form::Module`.
     fn form(&mut self, form: &Form, value: &Expr, field: &str) -> Option<ModRef> {
         let ok = match form {
@@ -101,6 +142,7 @@ impl Checker<'_> {
             Form::Str => matches!(value, Expr::Lit { lit: Lit::Str(_), .. }),
             Form::F64Pair => matches!(value, Expr::Tuple { elems, .. } if elems.len() == 2 && elems.iter().all(|e| matches!(e, Expr::Lit { lit: Lit::Float(_) | Lit::Nat(_), .. }))),
             Form::Name => matches!(value, Expr::Var { path } if path.segs.len() == 1),
+            Form::Bool => matches!(value, Expr::Var { path } if path.is_single("true") || path.is_single("false")),
             Form::Module => {
                 return match value {
                     Expr::Var { path } => match self.module_path(path) {
@@ -227,6 +269,8 @@ enum Form {
     F64Pair,
     /// A bare name (`adamw`, `int8`, `sm_90`).
     Name,
+    /// `true` or `false`.
+    Bool,
     Module,
     Schedule,
     Data,
@@ -248,6 +292,7 @@ impl Form {
             Form::Str => "a string",
             Form::F64Pair => "`(f64, f64)`",
             Form::Name => "a name",
+            Form::Bool => "`true` or `false`",
             Form::Module => "a module",
             Form::Schedule => "`cosine(warmup = N)`, `linear(warmup = N)` or `constant()`",
             Form::Data => "`stream \"path\" |> shuffle(seed = N) |> batch(B = N)`",
@@ -264,6 +309,7 @@ impl Form {
 }
 
 const OPTIMIZER: [(&str, Form); 6] = [("lr", Form::F64), ("betas", Form::F64Pair), ("weight_decay", Form::F64), ("grad_clip", Form::F64), ("schedule", Form::Schedule), ("eps", Form::F64)];
+const SGD: [(&str, Form); 6] = [("lr", Form::F64), ("momentum", Form::F64), ("weight_decay", Form::F64), ("nesterov", Form::Bool), ("grad_clip", Form::F64), ("schedule", Form::Schedule)];
 const TRAINING: [(&str, Form); 7] =
     [("model", Form::Module), ("objective", Form::Name), ("optimizer", Form::Name), ("data", Form::Data), ("epochs", Form::Nat), ("parallel", Form::Parallel), ("precision", Form::Precision)];
 const INFERENCE: [(&str, Form); 7] = [

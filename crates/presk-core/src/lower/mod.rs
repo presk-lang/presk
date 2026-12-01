@@ -54,7 +54,7 @@ pub struct Trace {
 /// [`lower_with`], and the [`Trace`] of what it made: the program is the
 /// same.
 pub fn lower_traced(elab: &ElabProgram, typed: &TypedProgram, opts: &Options) -> (Program, Vec<Diagnostic>, Trace) {
-    let mut l = Lowerer { elab, typed, opts: opts.clone(), funcs: vec![], diags: vec![], fn_ids: HashMap::new(), init_ids: HashMap::new(), rules: HashMap::new() };
+    let mut l = Lowerer { elab, typed, opts: opts.clone(), funcs: vec![], diags: vec![], fn_ids: HashMap::new(), init_ids: HashMap::new(), rules: HashMap::new(), writes: HashMap::new() };
     // Allocate ids first so calls can refer to functions lowered later.
     for (i, f) in elab.fns.iter().enumerate() {
         let id = FuncId(l.funcs.len() as u32);
@@ -74,7 +74,23 @@ pub fn lower_traced(elab: &ElabProgram, typed: &TypedProgram, opts: &Options) ->
     }
     l.lower_optimizers();
     let mut trace = Trace { rules: std::mem::take(&mut l.rules) };
-    let mut prog = Program { funcs: l.funcs };
+    let writes = std::mem::take(&mut l.writes);
+    let mut prog = Program { funcs: l.funcs, ..Program::default() };
+    // A module's states, which no gradient reaches (D224).
+    for (i, m) in elab.modules.iter().enumerate() {
+        let states: Vec<String> = m.params.iter().filter(|p| p.state).map(|p| p.name.clone()).collect();
+        if !states.is_empty() {
+            prog.states.insert(ModuleId(i as u32), states);
+        }
+    }
+    // The training mode returns the states a function writes beside its
+    // value, to its callers and to the training run (D224).
+    if opts.mode == crate::inference::Mode::Training && !writes.is_empty() {
+        let objectives: Vec<FuncId> = typed.training.iter().filter_map(|r| l.fn_ids.get(&r.objective).copied()).collect();
+        for d in crate::state::thread(&mut prog, writes, &objectives) {
+            l.diags.push(d);
+        }
+    }
     if opts.mode == crate::inference::Mode::Inference {
         let removed = crate::inference::reading(&mut prog);
         for (i, f) in prog.funcs.iter().enumerate() {
@@ -110,6 +126,9 @@ pub(crate) struct Lowerer<'p> {
     pub(crate) init_ids: HashMap<ModuleId, FuncId>,
     /// [`Trace::rules`], filled as each function is finished.
     pub(crate) rules: HashMap<FuncId, HashMap<VarId, String>>,
+    /// The states each function writes in the training mode, as lowered
+    /// (D224): [`crate::state::thread`] carries them to the callers.
+    pub(crate) writes: HashMap<FuncId, Vec<crate::state::Write>>,
 }
 
 /// The body under construction.

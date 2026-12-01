@@ -93,6 +93,17 @@ fn cases() -> Vec<Case> {
     out
 }
 
+/// A value's real leaves as the bits of their `f64` values, the rest as
+/// they are: a leaf the entry passes through unchanged keeps its type at
+/// rest, as `sgd.step` keeps a state (plan 0.19.0 step 3, D224), where the
+/// parameters rounded first are in the default type, with the same value.
+fn values(v: &Value) -> Value {
+    v.clone().map_leaves(&mut |l| match l {
+        Value::Real(t) => Value::Real(presk_rt::Tensor { axes: t.axes.clone(), data: presk_rt::Buf::F64(t.data.to_f64().into()) }),
+        other => other.clone(),
+    })
+}
+
 /// Runs `entry` under `r` on `b`, on `args` as `presk run` passes them.
 fn run(b: &mut dyn Backend, c: &Case, func: presk_core::FuncId, fdims: &presk_interp::eval::Dims, r: &Realization, mut args: Vec<Value>) -> Value {
     r.store_params(&mut args).unwrap_or_else(|e| panic!("{} under {}: {}", c.entry, r.label(), e.message));
@@ -125,7 +136,7 @@ fn parameters_in_their_own_types_are_rounded_once_on_every_executor() {
                 if own.bytes() <= default.bytes() {
                     let mut b0: Box<dyn Backend> = if native { Box::new(native_backend(&core, &prog, &plain).unwrap()) } else { Box::new(KernelBackend::new(&core, &prog, &plain)) };
                     let want = run(b0.as_mut(), &c, func, &fdims, &plain, rounded.clone());
-                    assert_eq!(got, want, "{what} on {}: not the bits of the parameters rounded once", b.name());
+                    assert_eq!(values(&got), values(&want), "{what} on {}: not the bits of the parameters rounded once", b.name());
                     outs.push(Some(want));
                 } else {
                     outs.push(None);

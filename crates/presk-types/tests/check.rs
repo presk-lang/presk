@@ -44,6 +44,25 @@ fn examples_type_check() {
     }
 }
 
+/// Static assertions that the other facts do not entail are facts of their
+/// file (plan 0.19.0 step 1, D222): `assumed_facts.psk` elaborates with both
+/// of its assertions assumed, `D / 12` an axis of a signature and a window of
+/// 3 over `H` given its position, and checks with no error.
+#[test]
+fn assumed_assertions_are_facts() {
+    chdir_root();
+    let rel = "examples/tests/data/assumed_facts.psk";
+    let mut sm = SourceMap::new();
+    let id = sm.load(Path::new(rel)).unwrap();
+    let (program, _) = parse_file(&sm, id);
+    let (prog, diags) = elab::elaborate(&mut sm, id, program, &Options::default());
+    assert!(diags.iter().all(|d| !d.is_error()), "{}", render_all(&diags, &sm, false));
+    assert_eq!(prog.assumed.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["D % 12 == 0", "H >= 3"]);
+    assert!(prog.units[prog.main].asserts.iter().all(|(_, how)| *how == elab::Asserted::Assumed));
+    let (_, diags) = check::check(&sm, &prog);
+    assert!(diags.iter().all(|d| !d.is_error()), "{}", render_all(&diags, &sm, false));
+}
+
 #[test]
 fn diagnostics_corpus() {
     chdir_root();

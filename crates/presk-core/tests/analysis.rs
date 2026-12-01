@@ -53,7 +53,7 @@ fn examples_analysis() {
 #[test]
 fn diagnostics_corpus() {
     chdir_root();
-    insta::glob!(repo_root().join("examples/tests/diag"), "{reg,eff}_*.psk", |path| {
+    insta::glob!(repo_root().join("examples/tests/diag"), "{reg,eff,state}_*.psk", |path| {
         let rel = path.strip_prefix(repo_root()).unwrap().display().to_string();
         let (sm, _summary, diags) = analyze(&rel);
         assert!(diags.iter().any(|d| d.is_error()), "{rel} produced no error");

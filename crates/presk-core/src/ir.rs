@@ -16,15 +16,41 @@ use presk_types::dim::{DimExpr, DimVar};
 use presk_types::elab::FnId;
 use presk_types::ty::{ModRef, Ty};
 
+pub use presk_types::check::Window;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct FuncId(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 pub struct VarId(pub u32);
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Program {
     pub funcs: Vec<Func>,
+    /// A module's states (plan 0.19.0 step 3, D224): the leaves of its
+    /// tree that the gradient does not reach, by module and in the order
+    /// of the declarations.
+    pub states: BTreeMap<presk_types::ty::ModuleId, Vec<String>>,
+    /// The functions a training run's evaluation updates states through
+    /// (`crate::state`), by name: such a function returns `(value, (w₁, …,
+    /// wₖ))`, `wᵢ` the new value of the leaf `writes[i]`. Its `.vjp`
+    /// differentiates the value alone.
+    pub writes: BTreeMap<String, Vec<StateLeaf>>,
+}
+
+/// A leaf of a parameter tree that a function writes: its tree is the
+/// function's parameter `param`, and the leaf is under `path` there.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StateLeaf {
+    pub param: usize,
+    pub path: Vec<String>,
+}
+
+impl StateLeaf {
+    /// `a.b.c`, as a leaf of a tree is named ([`presk_types::ty::ParamsTree::leaves`]).
+    pub fn dotted(&self) -> String {
+        self.path.join(".")
+    }
 }
 
 impl Program {
@@ -259,6 +285,32 @@ pub enum PrimOp {
     Slice { axis: String, lo: DimExpr, hi: DimExpr },
     /// `concat(axis a, x, y)`: `x`, then `y`, along the axis both carry.
     Concat { axis: String },
+    /// `window(axis a, off: K, stride = s, dilation = d, pad = (p0, p1), x)`
+    /// (plan 0.19.0 §3.1, D222): axis `a` at the length `⌊(N + p0 + p1 −
+    /// d·(K − 1) − 1) / s⌋ + 1`, followed by a new axis `off` of length `K`,
+    /// the element `(i, k)` being `x[a: s·i + d·k − p0]`, or zero where that
+    /// index is outside `0..N`. A view: no rounding, no arithmetic.
+    Window(Window),
+    /// `max(axis a, x)`, `min(axis a, x)` (plan 0.19.0 §3.2, D223): axis
+    /// `a` removed, the elementwise `max` (`min`) folded along it in its
+    /// order, so that at a tie the later position gives the value. `(x)`,
+    /// or `(x, mask)` with the mask a `bool[S2]` that broadcasts into `x`:
+    /// over the positions the mask allows, `0` where it allows none, as
+    /// `softmax` gives `0` where it refuses. Exact: no rounding.
+    MaxAxis { axis: String },
+    MinAxis { axis: String },
+    /// `(x)` or `(x, mask)`: `1` at the position along `axis` whose value
+    /// `MaxAxis` (`MinAxis`) gives, the last of equal maxima among the
+    /// positions the mask allows, `0` elsewhere and everywhere along a row
+    /// the mask refuses. The derivative of `max` over an axis is the
+    /// cotangent times it (D223); piecewise constant, it has no adjoint.
+    MaxIndicator { axis: String },
+    MinIndicator { axis: String },
+    /// `repeat(axis a, n, x)` (plan 0.19.0 §3.3, D223): axis `a`, of length
+    /// `N`, read as an axis of length `n·N` whose element `j` is `x[a: ⌊j /
+    /// n⌋]`, `n` a positive constant. A view; its adjoint sums each group
+    /// of `n`, a split of the axis and a sum (no primitive of its own).
+    Repeat { axis: String, n: u64 },
     /// `merge(axis a, axis b, x)`: two adjacent axes become one, row-major
     /// (`(i, j) ↦ i·|b| + j`). The new axis is unnamed, as `embed`'s is. A
     /// pure retag: row-major buffers make this metadata-only.
@@ -331,6 +383,10 @@ pub enum PrimOp {
     SliceVjp { axis: String, lo: DimExpr, hi: DimExpr },
     /// `(stacked, ct)`: zeros like the stacked tree with slice `index` set to `ct`.
     ScatterParams { index: u64 },
+    /// `(template, ct)`: the adjoint of `Window`, the overlap-add of the
+    /// cotangent into the template's axis: element `j` of the axis is the
+    /// sum of the `ct[i, k]` with `s·i + d·k − p0 = j` (D222).
+    WindowVjp(Window),
     /// `(stacked, i : nat, value)`: the stacked value with slice `i` replaced.
     SetSlice,
 }
@@ -339,6 +395,22 @@ pub enum PrimOp {
 /// constant as its value, a symbol by its number (`pretty` prints names).
 fn show_dim(d: &DimExpr) -> String {
     d.display(&|v: DimVar| format!("#{}", v.0))
+}
+
+/// `a, off: K` with the stride, dilation and padding that are not their
+/// defaults: `h, kh: 3 stride 2 pad (1, 1)`.
+pub fn show_window(w: &Window, dim: &dyn Fn(&DimExpr) -> String) -> String {
+    let mut s = format!("{}, {}: {}", w.axis, w.off, dim(&w.k));
+    if w.stride != 1 {
+        s.push_str(&format!(" stride {}", w.stride));
+    }
+    if w.dilation != 1 {
+        s.push_str(&format!(" dilation {}", w.dilation));
+    }
+    if !w.pad.0.is_zero() || !w.pad.1.is_zero() {
+        s.push_str(&format!(" pad ({}, {})", dim(&w.pad.0), dim(&w.pad.1)));
+    }
+    s
 }
 
 impl PrimOp {
@@ -382,6 +454,12 @@ impl PrimOp {
             PrimOp::IndexConst { axis, index } => format!("index {axis}: {index}"),
             PrimOp::Slice { axis, lo, hi } => format!("slice {axis}: {}..{}", show_dim(lo), show_dim(hi)),
             PrimOp::Concat { axis } => format!("concat {axis}"),
+            PrimOp::Window(w) => format!("window {}", show_window(w, &|d| show_dim(d))),
+            PrimOp::MaxAxis { axis } => format!("max axis {axis}"),
+            PrimOp::MinAxis { axis } => format!("min axis {axis}"),
+            PrimOp::MaxIndicator { axis } => format!("max_indicator axis {axis}"),
+            PrimOp::MinIndicator { axis } => format!("min_indicator axis {axis}"),
+            PrimOp::Repeat { axis, n } => format!("repeat {axis}, {n}"),
             PrimOp::MergeAxes { a, b } => format!("merge {a}, {b}"),
             PrimOp::SplitAxes { a, n1, n2, .. } => format!("split {a} into {n1}, {n2}"),
             PrimOp::ReshapeLike => "reshape_like".into(),
@@ -416,6 +494,7 @@ impl PrimOp {
             PrimOp::ScatterIndex { axis, index } => format!("scatter_index {axis}: {index}"),
             PrimOp::SliceVjp { axis, lo, hi } => format!("slice_vjp {axis}: {}..{}", show_dim(lo), show_dim(hi)),
             PrimOp::ScatterParams { index } => format!("scatter_params {index}"),
+            PrimOp::WindowVjp(w) => format!("window_vjp {}", show_window(w, &|d| show_dim(d))),
         }
     }
 

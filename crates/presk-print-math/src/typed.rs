@@ -46,7 +46,9 @@ pub struct Display {
 /// A module, or a function of a file.
 #[derive(Clone, Debug)]
 pub enum Item {
-    Module { head: M, params: Vec<M>, fns: Vec<Display>, span: Span },
+    /// A module: its parameters and sub-modules, its states (plan 0.19.0
+    /// step 3, D224), its functions.
+    Module { head: M, params: Vec<M>, states: Vec<M>, fns: Vec<Display>, span: Span },
     Fn(Display),
 }
 
@@ -206,11 +208,13 @@ impl<'a> P<'a> {
         let def = self.elab.module(mid);
         let head = if m.typarams.is_empty() { M::code(&m.name.name) } else { M::Braced(Box::new(M::code(&m.name.name)), m.typarams.iter().map(|t| M::name(&t.name.name)).collect()) };
         let mut params = Vec::new();
+        let mut states = Vec::new();
         for member in &m.members {
             match member {
-                Member::Param { names, ty, .. } => {
+                Member::Param { names, ty, state, .. } => {
                     for n in names {
-                        params.push(M::rel(R::Has, M::name(&n.name), self.ty(ty)));
+                        let rel = M::rel(R::Has, M::name(&n.name), self.ty(ty));
+                        if *state { states.push(rel) } else { params.push(rel) }
                     }
                 }
                 Member::Use { names, module, .. } => {
@@ -218,7 +222,7 @@ impl<'a> P<'a> {
                         params.push(M::rel(R::Has, M::name(&n.name), self.modexpr(module)));
                     }
                 }
-                Member::Fn(_) => {}
+                Member::Fn(_) | Member::Assert { .. } => {}
             }
         }
         self.module = Some(mid);
@@ -233,7 +237,7 @@ impl<'a> P<'a> {
         }
         self.module = None;
         self.module_ast = None;
-        Item::Module { head, params, fns, span: m.span }
+        Item::Module { head, params, states, fns, span: m.span }
     }
 
     fn function(&mut self, fid: FnId, f: &'a ast::FnDecl) -> Display {
@@ -678,9 +682,42 @@ impl<'a> P<'a> {
                 let (a, b) = (x(self, 0), x(self, 1));
                 M::op("dot", vec![], vec![a, b])
             }
+            // Over an axis (D223), with its mask as `softmax`'s.
+            "max" | "min" if !axes.is_empty() => {
+                let mut ops = vec![x(self, 0)];
+                if let Some((_, m)) = named.iter().find(|(n, _)| *n == "where") {
+                    ops.push(self.tensor(m));
+                }
+                M::op(format!("{name} axis"), vec![code_axes(&axes)], ops)
+            }
             "max" | "min" => {
                 let (a, b) = (x(self, 0), x(self, 1));
                 M::op(name, vec![], vec![a, b])
+            }
+            // `batch_norm c momentum m eps ε x, weight, bias, mean, var`
+            // (D224), the defaults left out as the source leaves them.
+            "batch_norm" => {
+                let ops: Vec<M> = (0..5).map(|i| x(self, i)).collect();
+                let mut g = vec![code_axes(&axes)];
+                for (n, e) in &named {
+                    g.push(vec![M::code(*n)]);
+                    g.push(vec![match e {
+                        Expr::Lit { lit: presk_syntax::ast::Lit::Float(t) | presk_syntax::ast::Lit::Nat(t), .. } => M::num(t.clone()),
+                        other => self.gap(other.span()),
+                    }]);
+                }
+                M::op("batch_norm", g, ops)
+            }
+            // `repeat a, n x` (D223).
+            "repeat" => {
+                let n = args.iter().find_map(|a| match a {
+                    Arg::Pos(e) => Some(self.dim(e)),
+                    _ => None,
+                });
+                let v = x(self, 1);
+                let mut g = code_axes(&axes);
+                g.extend(n);
+                M::op("repeat", vec![g], vec![v])
             }
             // `clamp(x, lo, hi)`: `min (max x, lo), hi`, which it denotes.
             "clamp" => {
@@ -690,6 +727,33 @@ impl<'a> P<'a> {
             "concat" => {
                 let (a, b) = (x(self, 0), x(self, 1));
                 M::op("concat", vec![code_axes(&axes)], vec![a, b])
+            }
+            // `window a, o: K stride s dilation d pad (p₀, p₁) x` (D222), the
+            // defaults left out as the source leaves them.
+            "window" | "max_pool" => {
+                let v = x(self, 0);
+                let mut g = vec![code_axes(&axes)];
+                for (n, e) in &named {
+                    match *n {
+                        "stride" | "dilation" => {
+                            g.push(vec![M::code(*n)]);
+                            g.push(vec![self.dim(e)]);
+                        }
+                        "pad" => {
+                            g.push(vec![M::code("pad")]);
+                            let pair = match e {
+                                Expr::Tuple { elems, .. } => M::Tuple(elems.iter().map(|p| self.dim(p)).collect()),
+                                other => self.gap(other.span()),
+                            };
+                            g.push(vec![pair]);
+                        }
+                        off => {
+                            let k = self.dim(e);
+                            g[0].push(M::AxisLen(off.to_string(), Box::new(k)));
+                        }
+                    }
+                }
+                M::op(name, g, vec![v])
             }
             "dropout" => {
                 let (r, k, v) = (x(self, 0), x(self, 1), x(self, 2));

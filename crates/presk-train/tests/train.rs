@@ -50,7 +50,7 @@ fn tmp(name: &str) -> PathBuf {
 fn regression_converges_and_checkpoints_round_trip() {
     let (prog, typed, mut core) = prepare("examples/tests/train/mlp_regression.psk", &[]);
     let ckpt = tmp("reg");
-    let opts = TrainOptions { data: None, steps: Some(200), epochs: None, seed: 0, bits: 256, realize: Realization::uniform(Dtype::F64), ckpt: Some(ckpt.clone()), checkpoints: true };
+    let opts = TrainOptions { data: None, steps: Some(200), epochs: None, seed: 0, bits: 256, realize: Realization::uniform(Dtype::F64), ckpt: Some(ckpt.clone()), checkpoints: true, weights: None, optimizer_state: false };
     let fns = prepare_training(&mut core, &prog, &typed).unwrap();
     let mut backend = InterpBackend::new(&core, &prog, 256);
     let out = train(&mut backend, &core, &prog, &typed, &fns, &opts, |_| {}).unwrap();
@@ -91,7 +91,7 @@ fn minigpt_twenty_steps() {
     // The example's `checkpoint every 1000 steps to "ckpt/"` would write next to the
     // example file: redirect to a temporary directory.
     let ckpt = tmp("minigpt");
-    let opts = TrainOptions { data: None, steps: Some(20), epochs: None, seed: 0, bits: 64, realize: Realization::uniform(Dtype::F64), ckpt: Some(ckpt.clone()), checkpoints: true };
+    let opts = TrainOptions { data: None, steps: Some(20), epochs: None, seed: 0, bits: 64, realize: Realization::uniform(Dtype::F64), ckpt: Some(ckpt.clone()), checkpoints: true, weights: None, optimizer_state: false };
     let fns = prepare_training(&mut core, &prog, &typed).unwrap();
     let mut backend = InterpBackend::new(&core, &prog, 64);
     let out = train(&mut backend, &core, &prog, &typed, &fns, &opts, |_| {}).unwrap();
@@ -112,7 +112,7 @@ fn dropout_trains_from_a_per_step_key() {
     let (prog, typed, mut core) = prepare("examples/tests/train/dropout_reg.psk", &[]);
     let fns = prepare_training(&mut core, &prog, &typed).unwrap();
     assert!(fns.key, "the objective takes a key between θ and the batch");
-    let opts = TrainOptions { data: None, steps: Some(120), epochs: None, seed: 0, bits: 256, realize: Realization::uniform(Dtype::F64), ckpt: None, checkpoints: false };
+    let opts = TrainOptions { data: None, steps: Some(120), epochs: None, seed: 0, bits: 256, realize: Realization::uniform(Dtype::F64), ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
     let run = |seed: u64| {
         let o = TrainOptions { seed, ..opts.clone() };
         let mut backend = InterpBackend::new(&core, &prog, 256);
@@ -170,7 +170,7 @@ fn a_quantised_realization_runs_on_dequantised_weights() {
     let Err(e) = presk_rt::run_with(&mut b, &core, &prog, &opts, &bad) else { panic!("a misspelt parameter ran") };
     assert_eq!(e.code, "E7001");
 
-    let topts = TrainOptions { data: None, steps: Some(1), epochs: None, seed: 0, bits: 64, realize: r, ckpt: None, checkpoints: false };
+    let topts = TrainOptions { data: None, steps: Some(1), epochs: None, seed: 0, bits: 64, realize: r, ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
     let mut b = InterpBackend::new(&core, &prog, 64);
     let e = train(&mut b, &core, &prog, &typed, &fns, &topts, |_| {}).unwrap_err();
     assert!(e.message.contains("trained weights"), "{}", e.message);
@@ -185,7 +185,7 @@ fn training_refuses_parameters_in_their_own_types() {
     let fns = prepare_training(&mut core, &prog, &typed).unwrap();
     let mut r = Realization::uniform(Dtype::F64);
     r.params.insert("l1.w".into(), Dtype::BF16);
-    let topts = TrainOptions { data: None, steps: Some(1), epochs: None, seed: 0, bits: 64, realize: r, ckpt: None, checkpoints: false };
+    let topts = TrainOptions { data: None, steps: Some(1), epochs: None, seed: 0, bits: 64, realize: r, ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
     let mut b = InterpBackend::new(&core, &prog, 64);
     let e = train(&mut b, &core, &prog, &typed, &fns, &topts, |_| {}).unwrap_err();
     assert_eq!(e.code, "E7001");

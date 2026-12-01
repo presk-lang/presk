@@ -46,7 +46,7 @@ fn tiny() -> &'static Tiny {
         let _ = presk_core::ad::transform(&mut core);
         let fns = prepare_training(&mut core, &prog, &typed).unwrap();
         let dir = std::env::temp_dir().join(format!("presk-step-{}", std::process::id()));
-        let topts = TrainOptions { data: None, steps: Some(5), epochs: None, seed: 0, bits: 64, realize: Realization::uniform(Dtype::F64), ckpt: Some(dir.clone()), checkpoints: true };
+        let topts = TrainOptions { data: None, steps: Some(5), epochs: None, seed: 0, bits: 64, realize: Realization::uniform(Dtype::F64), ckpt: Some(dir.clone()), checkpoints: true, weights: None, optimizer_state: false };
         let mut b = KernelBackend::new(&core, &prog, &Realization::uniform(Dtype::F64));
         train(&mut b, &core, &prog, &typed, &fns, &topts, |_| {}).unwrap();
         Tiny { prog, typed, core, fns, ckpt: dir.join("final.psk.d") }
@@ -104,7 +104,7 @@ fn f64_is_the_exact_step_and_f32_is_not() {
 fn a_realization_by_function_reaches_the_optimizer() {
     let t = tiny();
     let run = |r: Realization| {
-        let o = TrainOptions { data: None, steps: Some(2), epochs: None, seed: 0, bits: 64, realize: r.clone(), ckpt: None, checkpoints: false };
+        let o = TrainOptions { data: None, steps: Some(2), epochs: None, seed: 0, bits: 64, realize: r.clone(), ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
         let mut b = KernelBackend::new(&t.core, &t.prog, &r);
         train(&mut b, &t.core, &t.prog, &t.typed, &t.fns, &o, |_| {}).unwrap().theta
     };
@@ -185,7 +185,7 @@ fn the_step_s_sites_are_the_training_loop_s() {
         // The loop's, over one step.
         let mut b = InterpBackend::new(&core, &prog, 64);
         b.interp.magnitudes = Some(Default::default());
-        let topts = TrainOptions { data: None, steps: Some(1), epochs: None, seed: 0, bits: 64, realize: Realization::uniform(Dtype::F64), ckpt: None, checkpoints: false };
+        let topts = TrainOptions { data: None, steps: Some(1), epochs: None, seed: 0, bits: 64, realize: Realization::uniform(Dtype::F64), ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
         train(&mut b, &core, &prog, &typed, &fns, &topts, |_| {}).unwrap();
         let looped: std::collections::BTreeSet<String> = b.interp.magnitudes.take().unwrap().into_keys().collect();
         // Every step site in `bf16`, carried to the loop's plan.
@@ -246,7 +246,7 @@ fn the_step_solver_by_value_is_inside_its_budget() {
     assert!(sol.realization.storage.keys().all(|k| groups.iter().any(|g| &g.name == k)));
     // `presk train` runs it, and it changes the run.
     let train_under = |r: &Realization| {
-        let o = TrainOptions { data: None, steps: Some(2), epochs: None, seed: 0, bits: 64, realize: r.clone(), ckpt: None, checkpoints: false };
+        let o = TrainOptions { data: None, steps: Some(2), epochs: None, seed: 0, bits: 64, realize: r.clone(), ckpt: None, checkpoints: false, weights: None, optimizer_state: false };
         let mut b = KernelBackend::new(&t.core, &t.prog, r);
         train(&mut b, &t.core, &t.prog, &t.typed, &t.fns, &o, |_| {}).unwrap().theta
     };

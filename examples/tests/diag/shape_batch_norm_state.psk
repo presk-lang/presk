@@ -1,0 +1,15 @@
+-- E2019: `batch_norm`'s running statistics are states of its module (plan
+-- 0.19.0 step 3, D224). A parameter would be reached by the gradient and
+-- updated by the optimizer, and a training run updates the statistics where
+-- `batch_norm` reads them.
+dim B
+
+module Norm{C : dim} {
+  param weight : ℝ[ch: C] init = ones
+  param bias   : ℝ[ch: C]
+  param mean   : ℝ[ch: C]
+  state var    : ℝ[ch: C] init = ones
+
+  fn apply(x : ℝ[batch: B, ch: C]) -> ℝ[batch: B, ch: C] =
+    batch_norm(axis ch, x, weight, bias, mean, var)
+}

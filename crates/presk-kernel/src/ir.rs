@@ -172,7 +172,8 @@ pub enum CmpOp {
 
 /// Scalar expressions. `Iv`, `Si`, `I`, `LoadI`, `IAdd`/`IMul` and `ToI` are
 /// integers; everything else is a real of the kernel's dtype. `Cmp` compares
-/// two reals and is used only as the condition of `Select` and `If`.
+/// two reals and `ICmp` two integers; both are used only as the condition of
+/// `Select` and `If`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
     F(f64),
@@ -189,6 +190,11 @@ pub enum Expr {
     Bin(BinOp, Box<Expr>, Box<Expr>),
     Un(UnOp, Box<Expr>),
     Cmp(CmpOp, Box<Expr>, Box<Expr>),
+    /// The comparison of two integer expressions (plan 0.19.0 step 1,
+    /// D222): a window's guard, `0 ≤ s·i + d·k − p0 < N`, exact at any
+    /// length, where a comparison through `ToF` would round an index above
+    /// the kernel type's significand (2048 in binary16).
+    ICmp(CmpOp, Box<Expr>, Box<Expr>),
     Select(Box<Expr>, Box<Expr>, Box<Expr>),
     ToF(Box<Expr>),
     ToI(Box<Expr>),
@@ -421,7 +427,7 @@ impl Kernel {
                     }
                     ix.iter().for_each(|x| exprs(x, out, acc));
                 }
-                Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::VBin(_, a, b) => {
+                Expr::Bin(_, a, b) | Expr::Cmp(_, a, b) | Expr::ICmp(_, a, b) | Expr::VBin(_, a, b) => {
                     exprs(a, out, acc);
                     exprs(b, out, acc);
                 }
@@ -537,7 +543,7 @@ impl fmt::Display for Expr {
                 write!(f, "({a} {s} {b})")
             }
             Expr::Un(op, a) => write!(f, "{}({a})", format!("{op:?}").to_lowercase()),
-            Expr::Cmp(op, a, b) => {
+            Expr::Cmp(op, a, b) | Expr::ICmp(op, a, b) => {
                 let s = match op {
                     CmpOp::Lt => "<",
                     CmpOp::Le => "<=",

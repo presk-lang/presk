@@ -1,0 +1,155 @@
+-- resnet50.psk — ResNet-50 v1.5 for ImageNet, MLPerf's inference model
+-- (plan 0.19.0 step 4, D225): the network of `resnet50_v1.onnx`, the
+-- TensorFlow model converted to ONNX, whose BatchNorm is folded into every
+-- convolution's kernel and bias, so that every convolution has a bias and
+-- the program has no state.
+--
+-- The layers of the reference graph, node for node: a 7 × 7 stem of 64
+-- channels at stride 2 padded (3, 3), from 224 × 224 to 112 × 112, and its
+-- ReLU; a 3 × 3 max pool at stride 2 with TensorFlow's "SAME" padding,
+-- (0, 1), to 56 × 56; four stages of 3, 4, 6 and 3 bottleneck blocks of
+-- widths 64, 128, 256 and 512, each block 1 × 1, 3 × 3 and 1 × 1
+-- convolutions expanding the width four times, a ReLU after the first two
+-- and after the sum with the shortcut. A stage's first block projects its
+-- shortcut by a 1 × 1 convolution; in stages 2 to 4 it halves the map,
+-- the stride on the 3 × 3 convolution and on the projection (v1.5). Then
+-- the mean over the 7 × 7 map and a dense layer to 1 001 classes, the
+-- first TensorFlow's background. The program's result is the logits.
+--
+-- Every leaf is in the reference's own layout: a convolution's kernel
+-- `[out, in, kh, kw]`, the dense kernel `[in, out]`, so
+-- `experiments/vision/onnx_to_pskd.py` writes the ONNX initializers with
+-- no permutation. The initializers are not the reference's: its weights
+-- are MLPerf's, read by the converter (they are not in the repository).
+--
+-- A convolution is `ein` over two windows, its kernel on the left, as in
+-- `resnet20.psk`; a 1 × 1 convolution at stride 1 reads the map itself.
+-- The input is the reference's: 224 × 224 RGB, the channel means
+-- (123.68, 116.78, 103.94) subtracted, no division.
+dim B
+
+-- 1 × 1, stride 1: `I` channels to `O` at `N × N`.
+module Point{I O N : dim} {
+  param k : ℝ[ch: O, ch2: I, kh: 1, kw: 1] init = normal(std = 0.02)
+  param b : ℝ[ch: O]
+
+  fn apply(x : ℝ[batch: B, ch: I, h: N, w: N]) -> ℝ[batch: B, ch: O, h: N, w: N] =
+    ein[batch, ch, h, w](k * x) + b
+}
+
+-- 1 × 1, stride 2, unpadded, from 2·M to ⌊(2M − 1)/2⌋ + 1 = M.
+module PointDown{I O M : dim} {
+  static assert M >= 1
+  param k : ℝ[ch: O, ch2: I, kh: 1, kw: 1] init = normal(std = 0.02)
+  param b : ℝ[ch: O]
+
+  fn apply(x : ℝ[batch: B, ch: I, h: 2 * M, w: 2 * M]) -> ℝ[batch: B, ch: O, h: M, w: M] =
+    let p = window(axis w, kw: 1, stride = 2, window(axis h, kh: 1, stride = 2, x))
+    ein[batch, ch, h, w](k * p) + b
+}
+
+-- 3 × 3, stride 1, padded (1, 1): the map keeps its size.
+module Conv{I O N : dim} {
+  static assert N >= 1
+  param k : ℝ[ch: O, ch2: I, kh: 3, kw: 3] init = normal(std = 0.02)
+  param b : ℝ[ch: O]
+
+  fn apply(x : ℝ[batch: B, ch: I, h: N, w: N]) -> ℝ[batch: B, ch: O, h: N, w: N] =
+    let p = window(axis w, kw: 3, pad = (1, 1), window(axis h, kh: 3, pad = (1, 1), x))
+    ein[batch, ch, h, w](k * p) + b
+}
+
+-- 3 × 3, stride 2, padded (1, 1), from 2·M to ⌊(2M + 2 − 3)/2⌋ + 1 = M.
+module ConvDown{I O M : dim} {
+  static assert M >= 1
+  param k : ℝ[ch: O, ch2: I, kh: 3, kw: 3] init = normal(std = 0.02)
+  param b : ℝ[ch: O]
+
+  fn apply(x : ℝ[batch: B, ch: I, h: 2 * M, w: 2 * M]) -> ℝ[batch: B, ch: O, h: M, w: M] =
+    let p = window(axis w, kw: 3, stride = 2, pad = (1, 1), window(axis h, kh: 3, stride = 2, pad = (1, 1), x))
+    ein[batch, ch, h, w](k * p) + b
+}
+
+-- The stem: 7 × 7, stride 2, padded (3, 3), from 224 to ⌊(224 + 6 − 7)/2⌋
+-- + 1 = 112.
+module Stem {
+  param k : ℝ[ch: 64, ch2: 3, kh: 7, kw: 7] init = normal(std = 0.02)
+  param b : ℝ[ch: 64]
+
+  fn apply(x : ℝ[batch: B, ch: 3, h: 224, w: 224]) -> ℝ[batch: B, ch: 64, h: 112, w: 112] =
+    let p = window(axis w, kw: 7, stride = 2, pad = (3, 3), window(axis h, kh: 7, stride = 2, pad = (3, 3), x))
+    ein[batch, ch, h, w](k * p) + b
+}
+
+-- A bottleneck block of `C` channels and width `W` at `N × N`, its
+-- shortcut the identity.
+module Block{C W N : dim} {
+  static assert N >= 1
+  use conv1 : Point{C, W, N}
+  use conv2 : Conv{W, W, N}
+  use conv3 : Point{W, C, N}
+
+  fn apply(x : ℝ[batch: B, ch: C, h: N, w: N]) -> ℝ[batch: B, ch: C, h: N, w: N] =
+    let h1 = relu(conv1.apply(x))
+    let h2 = relu(conv2.apply(h1))
+    relu(conv3.apply(h2) + x)
+}
+
+-- The first block of stage 1: from `I` channels to `O` at `N × N`, its
+-- shortcut projected at stride 1.
+module Project{I W O N : dim} {
+  static assert N >= 1
+  use downsample : Point{I, O, N}
+  use conv1 : Point{I, W, N}
+  use conv2 : Conv{W, W, N}
+  use conv3 : Point{W, O, N}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: N, w: N]) -> ℝ[batch: B, ch: O, h: N, w: N] =
+    let h1 = relu(conv1.apply(x))
+    let h2 = relu(conv2.apply(h1))
+    relu(conv3.apply(h2) + downsample.apply(x))
+}
+
+-- The first block of stages 2 to 4: from `I` channels at `2M × 2M` to `O`
+-- at `M × M`, the stride on the 3 × 3 convolution and on the projection.
+module Down{I W O M : dim} {
+  static assert M >= 1
+  use downsample : PointDown{I, O, M}
+  use conv1 : Point{I, W, 2 * M}
+  use conv2 : ConvDown{W, W, M}
+  use conv3 : Point{W, O, M}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: 2 * M, w: 2 * M]) -> ℝ[batch: B, ch: O, h: M, w: M] =
+    let h1 = relu(conv1.apply(x))
+    let h2 = relu(conv2.apply(h1))
+    relu(conv3.apply(h2) + downsample.apply(x))
+}
+
+module ResNet50 {
+  use stem : Stem
+  use l1b0 : Project{64, 64, 256, 56}
+  use l1b1, l1b2 : Block{256, 64, 56}
+  use l2b0 : Down{256, 128, 512, 28}
+  use l2b1, l2b2, l2b3 : Block{512, 128, 28}
+  use l3b0 : Down{512, 256, 1024, 14}
+  use l3b1, l3b2, l3b3, l3b4, l3b5 : Block{1024, 256, 14}
+  use l4b0 : Down{1024, 512, 2048, 7}
+  use l4b1, l4b2 : Block{2048, 512, 7}
+  param fc_w : ℝ[ch: 2048, cls: 1001] init = normal(std = 0.02)
+  param fc_b : ℝ[cls: 1001]
+
+  fn apply(x : ℝ[batch: B, ch: 3, h: 224, w: 224]) -> ℝ[batch: B, cls: 1001] =
+    -- TensorFlow's "SAME" pool: 0 before and 1 after, ⌊(112 + 1 − 3)/2⌋ + 1 = 56.
+    let s0 = max_pool(axis w, kw: 3, stride = 2, pad = (0, 1), max_pool(axis h, kh: 3, stride = 2, pad = (0, 1), relu(stem.apply(x))))
+    let s1 = l1b2.apply(l1b1.apply(l1b0.apply(s0)))
+    let s2 = l2b3.apply(l2b2.apply(l2b1.apply(l2b0.apply(s1))))
+    let s3 = l3b5.apply(l3b4.apply(l3b3.apply(l3b2.apply(l3b1.apply(l3b0.apply(s2))))))
+    let s4 = l4b2.apply(l4b1.apply(l4b0.apply(s3)))
+    let pooled = mean(axis h, mean(axis w, s4))
+    ein[batch, cls](pooled * fc_w) + fc_b
+}
+
+-- The reference graph's `ArgMax:0`: the class of the largest logit, 0
+-- being TensorFlow's background (MLPerf's post-processing subtracts 1).
+fn classify(θ : params ResNet50, x : ℝ[batch: B, ch: 3, h: 224, w: 224]) -> idx[1001][batch: B] =
+  argmax(ResNet50.apply(θ, x))

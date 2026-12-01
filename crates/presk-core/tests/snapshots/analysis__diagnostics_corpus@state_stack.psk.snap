@@ -1,0 +1,14 @@
+---
+source: crates/presk-core/tests/analysis.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/state_stack.psk
+---
+[E5003] Error: a training run does not update these states: they are written in a function that a `stack` folds, whose result is the fold's accumulator
+    ,-[ examples/tests/diag/state_stack.psk:14:14 ]
+    |
+ 14 |     x + relu(batch_norm(axis ch, x, weight, bias, mean, var))
+    |              ^^^^^^^^^^^^^^^^^^^^^^^|^^^^^^^^^^^^^^^^^^^^^^^  
+    |                                     `------------------------- in `Block.apply`, which the training run's objective reaches
+    | 
+    | Note: a training run carries a module's states from the function that writes them up to its objective, through calls of module functions on their trees
+----'

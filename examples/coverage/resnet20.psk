@@ -1,0 +1,136 @@
+-- resnet20.psk — ResNet-20 for CIFAR-10, the core benchmarks' training
+-- model (plan 0.19.0 step 3, D224), trained by SGD with momentum and weight
+-- decay with BatchNorm on each batch's statistics, its running statistics
+-- the modules' states.
+--
+-- The layers of the reference's `nn.Module`: a 3 × 3 stem of 16 channels,
+-- three stages of three residual blocks at 32 × 32, 16 × 16 and 8 × 8 of
+-- 16, 32 and 64 channels, each block two 3 × 3 convolutions with their
+-- BatchNorm; a stage's first block halves the map by its first convolution's
+-- stride and adds a 1 × 1 convolution of stride 2 with its BatchNorm on the
+-- shortcut; then the mean over the map and a linear layer. No convolution
+-- has a bias. Every leaf is in the reference's own layout, a convolution's
+-- kernel `[out, in, kh, kw]`, so `experiments/vision/torch_to_pskd.py`
+-- writes the reference's parameters, states included, with no
+-- permutation. The initializers are not PyTorch's: the step of record
+-- starts from PyTorch's (`experiments/vision/resnet20_step.py`).
+--
+-- A convolution is `ein` over two windows, its kernel on the left: the
+-- kernel's `ch` is the output's channel axis and its `ch2` the input's,
+-- which the copy convention gives the windows' `ch`. A module whose window
+-- reads a map of its type parameter's size states that the map is not
+-- empty, a fact of the module checked at every instance.
+dim B
+
+-- BatchNorm over the batch and the map, as `nn.BatchNorm2d`.
+module Norm{C N : dim} {
+  param weight : ℝ[ch: C] init = ones
+  param bias   : ℝ[ch: C] init = zeros
+  state mean   : ℝ[ch: C] init = zeros
+  state var    : ℝ[ch: C] init = ones
+
+  fn apply(x : ℝ[batch: B, ch: C, h: N, w: N]) -> ℝ[batch: B, ch: C, h: N, w: N] =
+    batch_norm(axis ch, x, weight, bias, mean, var, momentum = 0.1, eps = 1e-5)
+}
+
+-- 3 × 3, stride 1, padded (1, 1): the map keeps its size.
+module Conv{I O N : dim} {
+  static assert N >= 1
+  param k : ℝ[ch: O, ch2: I, kh: 3, kw: 3] init = normal(std = 0.1)
+
+  fn apply(x : ℝ[batch: B, ch: I, h: N, w: N]) -> ℝ[batch: B, ch: O, h: N, w: N] =
+    let p = window(axis w, kw: 3, pad = (1, 1), window(axis h, kh: 3, pad = (1, 1), x))
+    ein[batch, ch, h, w](k * p)
+}
+
+-- 3 × 3, stride 2, padded (1, 1), from 2·M to ⌊(2M + 2 − 3)/2⌋ + 1 = M.
+module Down{I O M : dim} {
+  static assert M >= 1
+  param k : ℝ[ch: O, ch2: I, kh: 3, kw: 3] init = normal(std = 0.1)
+
+  fn apply(x : ℝ[batch: B, ch: I, h: 2 * M, w: 2 * M]) -> ℝ[batch: B, ch: O, h: M, w: M] =
+    let p = window(axis w, kw: 3, stride = 2, pad = (1, 1), window(axis h, kh: 3, stride = 2, pad = (1, 1), x))
+    ein[batch, ch, h, w](k * p)
+}
+
+-- 1 × 1, stride 2, unpadded, from 2·M to ⌊(2M − 1)/2⌋ + 1 = M.
+module Shortcut{I O M : dim} {
+  static assert M >= 1
+  param k : ℝ[ch: O, ch2: I, kh: 1, kw: 1] init = normal(std = 0.1)
+
+  fn apply(x : ℝ[batch: B, ch: I, h: 2 * M, w: 2 * M]) -> ℝ[batch: B, ch: O, h: M, w: M] =
+    let p = window(axis w, kw: 1, stride = 2, window(axis h, kh: 1, stride = 2, x))
+    ein[batch, ch, h, w](k * p)
+}
+
+-- A block of `C` channels at `N × N`, its shortcut the identity.
+module Block{C N : dim} {
+  static assert N >= 1
+  use conv1 : Conv{C, C, N}
+  use bn1   : Norm{C, N}
+  use conv2 : Conv{C, C, N}
+  use bn2   : Norm{C, N}
+
+  fn apply(x : ℝ[batch: B, ch: C, h: N, w: N]) -> ℝ[batch: B, ch: C, h: N, w: N] =
+    let out = relu(bn1.apply(conv1.apply(x)))
+    relu(bn2.apply(conv2.apply(out)) + x)
+}
+
+-- A stage's first block, from `I` channels at `2M × 2M` to `O` at `M × M`.
+module DownBlock{I O M : dim} {
+  static assert M >= 1
+  use conv1 : Down{I, O, M}
+  use bn1   : Norm{O, M}
+  use conv2 : Conv{O, O, M}
+  use bn2   : Norm{O, M}
+  use sc    : Shortcut{I, O, M}
+  use sc_bn : Norm{O, M}
+
+  fn apply(x : ℝ[batch: B, ch: I, h: 2 * M, w: 2 * M]) -> ℝ[batch: B, ch: O, h: M, w: M] =
+    let identity = sc_bn.apply(sc.apply(x))
+    let out = relu(bn1.apply(conv1.apply(x)))
+    relu(bn2.apply(conv2.apply(out)) + identity)
+}
+
+module ResNet20 {
+  use stem    : Conv{3, 16, 32}
+  use stem_bn : Norm{16, 32}
+  use l1b0, l1b1, l1b2 : Block{16, 32}
+  use l2b0 : DownBlock{16, 32, 16}
+  use l2b1, l2b2 : Block{32, 16}
+  use l3b0 : DownBlock{32, 64, 8}
+  use l3b1, l3b2 : Block{64, 8}
+  param fc_w : ℝ[cls: 10, ch: 64] init = normal(std = 0.1)
+  param fc_b : ℝ[cls: 10]
+
+  fn apply(x : ℝ[batch: B, ch: 3, h: 32, w: 32]) -> ℝ[batch: B, cls: 10] =
+    let s1 = l1b2.apply(l1b1.apply(l1b0.apply(relu(stem_bn.apply(stem.apply(x))))))
+    let s2 = l2b2.apply(l2b1.apply(l2b0.apply(s1)))
+    let s3 = l3b2.apply(l3b1.apply(l3b0.apply(s2)))
+    let pooled = mean(axis h, mean(axis w, s3))
+    ein[batch, cls](pooled * fc_w) + fc_b
+}
+
+-- `nn.CrossEntropyLoss`: the mean over the batch of −log softmax at the label.
+fn loss(θ : params ResNet20, batch : (ℝ[batch: B, ch: 3, h: 32, w: 32], idx[10][batch: B])) -> ℝ[] =
+  let (x, y) = batch
+  mean(cross_entropy(ResNet20.apply(θ, x), y))
+
+-- The reference's recipe: `torch.optim.SGD`, learning rate 0.1, momentum
+-- 0.9, weight decay 5·10⁻⁴ on every parameter.
+optimizer sgd {
+  lr           : f64 = 0.1
+  momentum     : f64 = 0.9
+  weight_decay : f64 = 5e-4
+}
+
+-- CIFAR-10's training images normalized as the reference's validation
+-- transform does, written by `experiments/vision/cifar_to_pskd.py` (the
+-- data are not in the repository: `presk train --data FILE`).
+training run {
+  model     = ResNet20
+  objective = loss
+  optimizer = sgd
+  data      = stream "data/cifar10_train.psk.d" |> shuffle(seed = 0) |> batch(B = 128)
+  epochs    : nat = 1
+}

@@ -111,7 +111,11 @@ impl Lowerer<'_> {
             let Some(items) = self.elab.units[self.elab.main].optimizers.get(&run.optimizer).cloned() else { continue };
             done.push((run.optimizer.clone(), run.model.clone()));
             let o = AdamW::from_items(&items);
-            self.lower_adamw(&run.optimizer, &run.model, &o, run.span);
+            if run.optimizer == "sgd" {
+                self.lower_sgd(&run.optimizer, &run.model, &Sgd::from_items(&items), &o, run.span);
+            } else {
+                self.lower_adamw(&run.optimizer, &run.model, &o, run.span);
+            }
         }
     }
 
@@ -154,20 +158,7 @@ impl Lowerer<'_> {
             let mut e = Emit { b: &mut b, scalar: scalar.clone(), span };
             let m = e.b.emit(Some("m".into()), p.clone(), Rhs::Proj(s, 0), span);
             let v = e.b.emit(Some("v".into()), p.clone(), Rhs::Proj(s, 1), span);
-            // Clipping to the global norm, as `clip_grad_norm_`.
-            let g = match &o.grad_clip {
-                None => g,
-                Some(c) => {
-                    let n2 = e.prim(PrimOp::SumSquares, vec![g], scalar.clone());
-                    let norm = e.prim(PrimOp::Sqrt, vec![n2], scalar.clone());
-                    let tiny = e.lit("1e-6");
-                    let denom = e.prim(PrimOp::Add, vec![norm, tiny], scalar.clone());
-                    let c = e.lit(c);
-                    let coef = e.prim(PrimOp::Div, vec![c, denom], scalar.clone());
-                    let factor = e.min1(coef);
-                    e.prim(PrimOp::Mul, vec![g, factor], p.clone())
-                }
-            };
+            let g = e.clip(o, g, &p);
             let one = e.lit("1");
             let (b1, b2) = (e.lit(&o.beta1), e.lit(&o.beta2));
             let omb1 = e.prim(PrimOp::Sub, vec![one, b1], scalar.clone());
@@ -199,6 +190,9 @@ impl Lowerer<'_> {
             let lr = e.b.emit(Some("lr".into()), scalar.clone(), Rhs::Call { f: lr_id, dim_args: Default::default(), args: vec![t, total] }, span);
             let scaled = e.prim(PrimOp::Mul, vec![dir, lr], p.clone());
             let theta2 = e.named("θ'", PrimOp::Sub, vec![theta, scaled], p.clone());
+            // A state is the forward pass's to update (D224): the step
+            // leaves it as it is, its weight decay included.
+            let theta2 = keep_states(self.elab, &mut e, theta2, theta, &p);
             let s2 = e.b.emit(Some("s'".into()), state_ty.clone(), Rhs::Tuple(vec![m2, v2]), span);
             e.b.emit(None, Ty::Tuple(vec![p.clone(), state_ty.clone()]), Rhs::Tuple(vec![theta2, s2]), span)
         };
@@ -218,6 +212,163 @@ impl Lowerer<'_> {
             body: Block { lets: b.lets, result },
             span,
         });
+    }
+}
+
+/// The fields of an `optimizer sgd` block (plan 0.19.0 §3.4, question 91,
+/// D224), with `torch.optim.SGD`'s defaults; its `lr`, `grad_clip` and
+/// `schedule` are read as [`AdamW`]'s.
+#[derive(Clone, Debug)]
+pub struct Sgd {
+    pub momentum: String,
+    pub weight_decay: String,
+    pub nesterov: bool,
+}
+
+impl Sgd {
+    pub fn from_items(items: &[ConfigItem]) -> Sgd {
+        let mut o = Sgd { momentum: "0".into(), weight_decay: "0".into(), nesterov: false };
+        for item in items {
+            let ConfigItem::Field { name, value, .. } = item else { continue };
+            match (name.name.as_str(), value) {
+                ("momentum", Expr::Lit { lit: Lit::Float(f) | Lit::Nat(f), .. }) => o.momentum = f.clone(),
+                ("weight_decay", Expr::Lit { lit: Lit::Float(f) | Lit::Nat(f), .. }) => o.weight_decay = f.clone(),
+                ("nesterov", Expr::Var { path }) => o.nesterov = path.is_single("true"),
+                _ => {}
+            }
+        }
+        o
+    }
+}
+
+impl Lowerer<'_> {
+    /// `sgd.init(θ) -> b`, `sgd.lr(t, total)` and `sgd.step(θ, b, g, t,
+    /// total) -> (θ', b')`: `torch.optim.SGD` without dampening, preceded
+    /// by the clipping of `clip_grad_norm_`. With `d = ĝ + λ θ`, `b' = μ b +
+    /// d` from `b = 0` (PyTorch's first step, `b = d`, is that), and `θ' = θ
+    /// − lr(t, total) · b'`, or `θ − lr(t, total) · (d + μ b')` with
+    /// `nesterov`. The buffers are a tree of the model's type; a state's
+    /// leaves are left as they are in both.
+    fn lower_sgd(&mut self, name: &str, model: &ModRef, o: &Sgd, a: &AdamW, span: Span) {
+        let p = Ty::Params(model.clone());
+        let dims = match model {
+            ModRef::Inst { def, .. } => self.init_dims(*def),
+            _ => vec![],
+        };
+        let origin = Origin::Optimizer { name: name.to_string(), model: model.clone() };
+        let scalar = Ty::scalar_real();
+
+        // ----- init(θ) -> b -----
+        let id = FuncId(self.funcs.len() as u32);
+        let mut b = Builder::new(id);
+        let theta = b.fresh();
+        let buf = b.emit(Some("b".into()), p.clone(), Rhs::Prim { op: PrimOp::ZerosLike, args: vec![theta] }, span);
+        self.funcs.push(Func { name: format!("{name}.init"), origin: origin.clone(), dims: dims.clone(), params: vec![Param { var: theta, name: "θ".into(), ty: p.clone() }], ret: p.clone(), effects: vec![], body: Block { lets: b.lets, result: buf }, span });
+
+        // ----- lr(t, total) -> ℝ[] -----
+        let id = FuncId(self.funcs.len() as u32);
+        let mut b = Builder::new(id);
+        let t = b.fresh();
+        let total = b.fresh();
+        let lr = {
+            let mut e = Emit { b: &mut b, scalar: scalar.clone(), span };
+            e.schedule(a, t, total)
+        };
+        self.funcs.push(Func { name: format!("{name}.lr"), origin: origin.clone(), dims: vec![], params: vec![Param { var: t, name: "t".into(), ty: Ty::Nat }, Param { var: total, name: "total".into(), ty: Ty::Nat }], ret: scalar.clone(), effects: vec![], body: Block { lets: b.lets, result: lr }, span });
+        let lr_id = id;
+
+        // ----- step(θ, b, g, t, total) -> (θ', b') -----
+        let id = FuncId(self.funcs.len() as u32);
+        let mut b = Builder::new(id);
+        let (theta, buf, g, t, total) = (b.fresh(), b.fresh(), b.fresh(), b.fresh(), b.fresh());
+        let result = {
+            let mut e = Emit { b: &mut b, scalar: scalar.clone(), span };
+            let g = e.clip(a, g, &p);
+            // d = ĝ + λ θ
+            let lambda = e.lit(&o.weight_decay);
+            let decay = e.prim(PrimOp::Mul, vec![theta, lambda], p.clone());
+            let d = e.named("d", PrimOp::Add, vec![g, decay], p.clone());
+            // b' = μ b + d
+            let mu = e.lit(&o.momentum);
+            let mb = e.prim(PrimOp::Mul, vec![buf, mu], p.clone());
+            let buf2 = e.named("b'", PrimOp::Add, vec![mb, d], p.clone());
+            let dir = if o.nesterov {
+                let mb2 = e.prim(PrimOp::Mul, vec![buf2, mu], p.clone());
+                e.prim(PrimOp::Add, vec![d, mb2], p.clone())
+            } else {
+                buf2
+            };
+            let lr = e.b.emit(Some("lr".into()), scalar.clone(), Rhs::Call { f: lr_id, dim_args: Default::default(), args: vec![t, total] }, span);
+            let scaled = e.prim(PrimOp::Mul, vec![dir, lr], p.clone());
+            let theta2 = e.named("θ'", PrimOp::Sub, vec![theta, scaled], p.clone());
+            let theta2 = keep_states(self.elab, &mut e, theta2, theta, &p);
+            let buf2 = keep_states(self.elab, &mut e, buf2, buf, &p);
+            e.b.emit(None, Ty::Tuple(vec![p.clone(), p.clone()]), Rhs::Tuple(vec![theta2, buf2]), span)
+        };
+        self.funcs.push(Func {
+            name: format!("{name}.step"),
+            origin,
+            dims,
+            params: vec![
+                Param { var: theta, name: "θ".into(), ty: p.clone() },
+                Param { var: buf, name: "b".into(), ty: p.clone() },
+                Param { var: g, name: "g".into(), ty: p.clone() },
+                Param { var: t, name: "t".into(), ty: Ty::Nat },
+                Param { var: total, name: "total".into(), ty: Ty::Nat },
+            ],
+            ret: Ty::Tuple(vec![p.clone(), p]),
+            effects: vec![],
+            body: Block { lets: b.lets, result },
+            span,
+        });
+    }
+}
+
+/// `new` with every state leaf of the tree type `p` taken from `old`
+/// (D224): one `set_field` per edge of the path to each, from the leaf up.
+fn keep_states(elab: &presk_types::elab::ElabProgram, e: &mut Emit, new: VarId, old: VarId, p: &Ty) -> VarId {
+    let Ty::Params(model) = p else { return new };
+    let mut out = new;
+    for path in elab.state_paths(model) {
+        let path: Vec<&str> = path.split('.').collect();
+        // The sub-trees along the path, in `out` and in `old`, with their types.
+        let mut tys = vec![p.clone()];
+        for n in &path {
+            let Some(t) = field_ty(elab, tys.last().unwrap(), n) else { return new };
+            tys.push(t);
+        }
+        let mut news = vec![out];
+        let mut olds = vec![old];
+        for (i, n) in path.iter().enumerate() {
+            let t = tys[i + 1].clone();
+            news.push(e.b.emit(None, t.clone(), Rhs::Field(news[i], n.to_string()), e.span));
+            olds.push(e.b.emit(None, t, Rhs::Field(olds[i], n.to_string()), e.span));
+        }
+        // The old leaf, set into each new sub-tree from the deepest up.
+        let mut v = *olds.last().unwrap();
+        for i in (0..path.len()).rev() {
+            v = e.prim(PrimOp::SetField { name: path[i].to_string() }, vec![news[i], v], tys[i].clone());
+        }
+        out = v;
+    }
+    out
+}
+
+/// The type of the field `name` of a tree of type `ty`: a leaf, or a
+/// sub-module's tree; through a stack, stacked.
+pub(crate) fn field_ty(elab: &presk_types::elab::ElabProgram, ty: &Ty, name: &str) -> Option<Ty> {
+    let Ty::Params(r) = ty else { return None };
+    match r {
+        ModRef::Inst { def, args } => {
+            let m = elab.module(*def);
+            let map = elab.inst_subst(*def, args);
+            if let Some(p) = m.params.iter().find(|p| p.name == name) {
+                return Some(p.ty.subst(&map));
+            }
+            m.uses.iter().find(|u| u.name == name).map(|u| Ty::Params(u.module.subst(&map)))
+        }
+        ModRef::Stack { n, inner } => field_ty(elab, &Ty::Params((**inner).clone()), name).map(|t| crate::ir::stack_ty(&t, n)),
+        ModRef::Compose(parts) => name.strip_prefix('_').and_then(|i| i.parse::<usize>().ok()).and_then(|i| parts.get(i)).map(|r| Ty::Params(r.clone())),
     }
 }
 
@@ -241,6 +392,24 @@ impl Emit<'_> {
     fn lit(&mut self, text: &str) -> VarId {
         let f = self.b.emit(None, Ty::F64, Rhs::Lit(CLit::Float(text.into())), self.span);
         self.prim(PrimOp::Real, vec![f], self.scalar.clone())
+    }
+
+    /// Clipping to the global norm, as `clip_grad_norm_`, with `grad_clip`.
+    fn clip(&mut self, o: &AdamW, g: VarId, p: &Ty) -> VarId {
+        match &o.grad_clip {
+            None => g,
+            Some(c) => {
+                let scalar = self.scalar.clone();
+                let n2 = self.prim(PrimOp::SumSquares, vec![g], scalar.clone());
+                let norm = self.prim(PrimOp::Sqrt, vec![n2], scalar.clone());
+                let tiny = self.lit("1e-6");
+                let denom = self.prim(PrimOp::Add, vec![norm, tiny], scalar.clone());
+                let c = self.lit(c);
+                let coef = self.prim(PrimOp::Div, vec![c, denom], scalar);
+                let factor = self.min1(coef);
+                self.prim(PrimOp::Mul, vec![g, factor], p.clone())
+            }
+        }
     }
 
     /// `min(1, x) = 1 − relu(1 − x)`.

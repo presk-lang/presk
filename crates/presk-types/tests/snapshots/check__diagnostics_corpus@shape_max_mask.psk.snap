@@ -1,0 +1,14 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_max_mask.psk
+---
+[E2002] Error: the mask of `max` must be a tensor of truth values `bool[…]`, found `ℝ[t: 4]`
+   ,-[ examples/tests/diag/shape_max_mask.psk:3:43 ]
+   |
+ 3 | fn f(x : ℝ[t: 4]) -> ℝ[] = max(axis t, x, where = x)
+   |                                           ^^^^|^^^^  
+   |                                               `------ not a mask
+   | 
+   | Note: `where = m` keeps the positions where `m` is true; a real mask added to the scores is no longer a mask
+---'

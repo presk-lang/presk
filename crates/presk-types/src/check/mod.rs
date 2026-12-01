@@ -45,6 +45,61 @@ pub struct EinInfo {
     pub contracted: Vec<String>,
 }
 
+/// `window(axis a, off: K, stride = s, dilation = d, pad = (p0, p1), x)`
+/// as the checker read it (plan 0.19.0 §3.1, question 88, D222): the
+/// element `(i, k)` of the result is `x[a: s·i + d·k − p0]`, or zero where
+/// that index is outside `0..N`; axis `a` keeps its name at the length
+/// `⌊(N + p0 + p1 − d·(K − 1) − 1) / s⌋ + 1`, and the new axis `off`, of
+/// length `K`, follows it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Window {
+    pub axis: String,
+    pub off: String,
+    pub k: DimExpr,
+    pub stride: u64,
+    pub dilation: u64,
+    pub pad: (DimExpr, DimExpr),
+}
+
+impl Window {
+    /// The output length of the axis, from its input length `n`.
+    pub fn len(&self, n: &DimExpr) -> DimExpr {
+        self.span_num(n).floor_div(self.stride).add(&DimExpr::nat(1))
+    }
+
+    /// `N + p0 + p1 − d·(K − 1) − 1`: the window has a position when it is
+    /// at least zero.
+    pub fn span_num(&self, n: &DimExpr) -> DimExpr {
+        let reach = self.k.sub(&DimExpr::nat(1)).scale(&crate::dim::rat(self.dilation as i64));
+        n.add(&self.pad.0).add(&self.pad.1).sub(&reach).sub(&DimExpr::nat(1))
+    }
+}
+
+/// `max_pool(…)` as the checker read it (D223): the types of the window of
+/// its operand, of the mask of `true` over the axis, and of that mask's
+/// window, through which it lowers.
+#[derive(Clone, Debug)]
+pub struct Pool {
+    pub windowed: Ty,
+    pub mask: Ty,
+    pub mask_windowed: Ty,
+}
+
+/// A call of `batch_norm(axis c, x, weight, bias, mean, var, momentum = m,
+/// eps = e)` (plan 0.19.0 §3.4, step 3, D224): the channel axis, the axes
+/// it normalizes over (every other axis of `x`, in `x`'s order, with their
+/// lengths), the two states it reads and, in a training run, updates, and
+/// its two constants as written.
+#[derive(Clone, Debug)]
+pub struct BatchNorm {
+    pub axis: String,
+    pub reduced: Vec<Axis>,
+    pub mean: String,
+    pub var: String,
+    pub momentum: String,
+    pub eps: String,
+}
+
 /// Side tables over the syntax trees, keyed by expression span.
 #[derive(Default, Debug)]
 pub struct TypedProgram {
@@ -60,6 +115,16 @@ pub struct TypedProgram {
     /// For a call of `clamp(x, lo, hi)`, by its span: the type of the
     /// `max(x, lo)` it lowers through, before `min` with `hi`.
     pub clamp_inner: HashMap<Span, Ty>,
+    /// For a call of `window(…)`, by its span: its axes, its length and its
+    /// stride, dilation and padding (plan 0.19.0 step 1, D222).
+    pub windows: HashMap<Span, Window>,
+    /// For a call of `max_pool(…)`, by its span: the types it lowers
+    /// through (D223); its window is in `windows`.
+    pub pools: HashMap<Span, Pool>,
+    /// For a call of `repeat(axis a, n, x)`, by its span: `n` (D223).
+    pub repeats: HashMap<Span, u64>,
+    /// For a call of `batch_norm(…)`, by its span (D224).
+    pub batch_norms: HashMap<Span, BatchNorm>,
     /// Type of every function parameter (declared or inferred), by (function, index).
     pub param_ty: HashMap<(FnId, usize), Ty>,
     /// For every call site: the callee's dimension variables (type parameters,
@@ -95,6 +160,7 @@ pub fn check(sm: &SourceMap, prog: &ElabProgram) -> (TypedProgram, Vec<Diagnosti
     for (i, f) in prog.fns.iter().enumerate() {
         c.check_fn(FnId(i as u32), f);
     }
+    c.check_call_facts();
     let calls = std::mem::take(&mut c.calls);
     c.diags.extend(recursion::fn_cycles(prog, &calls));
     for (i, m) in prog.modules.iter().enumerate() {
@@ -164,6 +230,13 @@ impl Env {
     }
     pub(crate) fn lookup(&self, name: &str) -> Option<&Binding> {
         self.scopes.iter().rev().flat_map(|s| s.iter().rev()).find(|(n, _)| n == name).map(|(_, b)| b)
+    }
+    /// Whether `name` is bound in the outermost scope, a module function's
+    /// members, and in no scope inside it (a `let` or a parameter of the
+    /// same name hides it).
+    pub(crate) fn is_member(&self, name: &str) -> bool {
+        let depth = self.scopes.iter().enumerate().rev().find(|(_, s)| s.iter().any(|(n, _)| n == name)).map(|(i, _)| i);
+        depth == Some(0)
     }
 }
 
@@ -252,6 +325,60 @@ impl<'p> Checker<'p> {
             }
         }
         self.typed.body_ty.insert(id, body_ty);
+    }
+
+    /// Every call whose instantiation replaces a dimension that an assumed
+    /// assertion of the callee's file mentions must satisfy it: the facts in
+    /// force entail it under the call's dimensions (the reference's
+    /// requirement "Facts at a call", for the assertions the checker takes
+    /// without proof; a bound is still not imposed at a call, D222). An
+    /// instantiation that nothing determines is left as it is.
+    fn check_call_facts(&mut self) {
+        use crate::presburger::{Validity, display_assignment, entails};
+        if self.prog.assumed.is_empty() {
+            return;
+        }
+        let mut calls: Vec<(Span, FnId, BTreeMap<DimVar, DimExpr>)> = self
+            .typed
+            .call_subst
+            .iter()
+            .filter_map(|(span, map)| match self.typed.callees.get(span) {
+                Some(Callee::Fn { id, .. }) => Some((*span, *id, map.clone())),
+                _ => None,
+            })
+            .collect();
+        calls.sort_by_key(|(s, _, _)| (s.file.0, s.start, s.end));
+        for (span, fid, map) in calls {
+            let f = self.prog.function(fid);
+            for a in self.prog.assumed.iter().filter(|a| a.unit == f.unit) {
+                let at = a.fact.subst(&map);
+                let at = match at {
+                    crate::presburger::Constraint::Eq(l, r) => crate::presburger::Constraint::Eq(self.resolve_dim(&l), self.resolve_dim(&r)),
+                    crate::presburger::Constraint::Le(l, r) => crate::presburger::Constraint::Le(self.resolve_dim(&l), self.resolve_dim(&r)),
+                    crate::presburger::Constraint::Divides(k, e) => crate::presburger::Constraint::Divides(k, self.resolve_dim(&e)),
+                };
+                if at == a.fact || at.vars().iter().any(|v| self.infer_dims.contains(v)) {
+                    continue;
+                }
+                let why = match entails(&self.prog.facts, &at) {
+                    Validity::Valid => continue,
+                    Validity::Invalid(w) if !at.vars().is_empty() => format!("fails for {}", display_assignment(&w, &at, &|v| self.prog.dim_name(v))),
+                    Validity::Invalid(_) => "is false".into(),
+                    Validity::Unknown => "cannot be proved from the facts here".into(),
+                };
+                let shown = at.display(&|v| self.prog.dim_name(v));
+                let (whose, note) = match &a.module {
+                    Some(m) => (format!("of the module `{m}`"), "an assertion on a module's type parameters is a fact of the module, and an obligation at every call that instantiates them"),
+                    None => (format!("of `{}`'s file", f.name), "an assertion on a symbolic dimension is a fact of its file, and an obligation at every call that gives that dimension another value"),
+                };
+                self.error(
+                    Diagnostic::error("E1004", format!("this call does not satisfy `{}`, a static assertion {whose}", a.text))
+                        .label(span, format!("at this call it reads `{shown}`, which {why}"))
+                        .label(a.span, "asserted here")
+                        .note(note),
+                );
+            }
+        }
     }
 
     /// `init = xavier_uniform | zeros | ones | normal(std = f64)`.

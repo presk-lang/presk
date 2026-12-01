@@ -103,7 +103,11 @@ The loop holds the parameters and AdamW's two moments across them. `presk
 memory FILE --step` records those calls as `presk train` prepares them, at
 `--dim`'s batch, under `--remat store` and `recompute`, side by side. It
 prints:
-- the parameters, the moments, the gradient, the batch;
+- the parameters, and of them the model's states when it has some
+  (0.19.0 step 3, D224: BatchNorm's running statistics, leaves of the tree
+  the loop holds), the optimizer's state (AdamW's two moments, or
+  `optimizer sgd`'s momentum buffers, a tree of the model's type), the
+  gradient, the batch;
 - what is **kept for the backward**: what the forward sweep made that is
   still live where the reverse sweep starts. That is the term `--remat`
   moves;

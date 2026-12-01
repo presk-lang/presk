@@ -576,12 +576,12 @@ impl Prop<'_> {
     fn prim(&mut self, op: &PrimOp, a: &[Bound], site: &str, k: f64, operands: &[String]) -> Bound {
         let x = a.first().copied().unwrap_or(Bound::EXACT_ZERO);
         let y = a.get(1).copied().unwrap_or(Bound::EXACT_ZERO);
-        if matches!(op, PrimOp::SumAll | PrimOp::Sum { .. } | PrimOp::SumTo | PrimOp::SumSquares | PrimOp::MeanAll | PrimOp::Mean { .. } | PrimOp::Dot | PrimOp::Matmul | PrimOp::Ein { .. } | PrimOp::DotVjpL | PrimOp::DotVjpR) {
+        if matches!(op, PrimOp::SumAll | PrimOp::Sum { .. } | PrimOp::SumTo | PrimOp::SumSquares | PrimOp::MeanAll | PrimOp::Mean { .. } | PrimOp::Dot | PrimOp::Matmul | PrimOp::Ein { .. } | PrimOp::DotVjpL | PrimOp::DotVjpR | PrimOp::WindowVjp(_)) {
             self.out.sums.insert(site.to_string(), k);
         }
         match op {
             // ----- exact, or error-free -----
-            PrimOp::Zeros { .. } | PrimOp::Ones { .. } | PrimOp::Positions { .. } | PrimOp::CausalMask { .. } | PrimOp::Pi | PrimOp::Normal { .. } | PrimOp::XavierUniform { .. } | PrimOp::SplitKey { .. } | PrimOp::Argmax | PrimOp::Sample | PrimOp::OneHot | PrimOp::Heaviside | PrimOp::Sign | PrimOp::ScatterIndex { .. } => {
+            PrimOp::Zeros { .. } | PrimOp::Ones { .. } | PrimOp::Positions { .. } | PrimOp::CausalMask { .. } | PrimOp::Pi | PrimOp::Normal { .. } | PrimOp::XavierUniform { .. } | PrimOp::SplitKey { .. } | PrimOp::Argmax | PrimOp::Sample | PrimOp::OneHot | PrimOp::Heaviside | PrimOp::Sign | PrimOp::ScatterIndex { .. } | PrimOp::MaxIndicator { .. } | PrimOp::MinIndicator { .. } => {
                 let m = self.mag_of(site, 1.0);
                 Bound::exact(m)
             }
@@ -591,7 +591,7 @@ impl Prop<'_> {
                 Bound { mag: m, floor: 0.0, err: self.rt(site, m) }
             }
             // ----- retags and selections: the data does not change -----
-            PrimOp::MergeAxes { .. } | PrimOp::SplitAxes { .. } | PrimOp::ReshapeLike | PrimOp::SplitHeads { .. } | PrimOp::MergeHeads { .. } | PrimOp::IndexConst { .. } | PrimOp::SliceParams { .. } | PrimOp::StackParams { .. } | PrimOp::SetField { .. } | PrimOp::SetElem { .. } | PrimOp::SetSlice | PrimOp::BroadcastLike | PrimOp::Embed | PrimOp::EmbedVjp | PrimOp::ScatterParams { .. } | PrimOp::Real | PrimOp::Slice { .. } | PrimOp::Concat { .. } => {
+            PrimOp::MergeAxes { .. } | PrimOp::SplitAxes { .. } | PrimOp::ReshapeLike | PrimOp::SplitHeads { .. } | PrimOp::MergeHeads { .. } | PrimOp::IndexConst { .. } | PrimOp::SliceParams { .. } | PrimOp::StackParams { .. } | PrimOp::SetField { .. } | PrimOp::SetElem { .. } | PrimOp::SetSlice | PrimOp::BroadcastLike | PrimOp::Embed | PrimOp::EmbedVjp | PrimOp::ScatterParams { .. } | PrimOp::Real | PrimOp::Slice { .. } | PrimOp::Concat { .. } | PrimOp::Window(_) | PrimOp::Repeat { .. } => {
                 let m = self.mag_of(site, x.mag.max(y.mag));
                 Bound { mag: m, floor: 0.0, err: a.iter().map(|b| b.err).fold(0.0, f64::max) }
             }
@@ -601,12 +601,24 @@ impl Prop<'_> {
                 let m = self.mag_of(site, y.mag);
                 Bound { mag: m, floor: 0.0, err: y.err }
             }
+            // A window's adjoint adds into each position of its template the
+            // cotangent of every window that read it, at most `K` terms
+            // (D222), in the cotangent's order: a sum of `k = K`.
+            PrimOp::WindowVjp(_) => {
+                let m = self.mag_of(site, y.mag * k);
+                let c = self.order_constant(k);
+                let partial = (y.mag * k).max(m);
+                Bound { mag: m, floor: 0.0, err: k * y.err + self.sum_ops(site, k, c, 0.0, partial, y.mag, operands.get(1..).unwrap_or(&[]), false) }
+            }
             PrimOp::ZerosLike => Bound::EXACT_ZERO,
             // ----- elementwise arithmetic -----
             PrimOp::Neg => Bound { mag: x.mag, floor: 0.0, err: x.err },
             PrimOp::Abs | PrimOp::Relu => Bound { mag: x.mag, floor: 0.0, err: x.err },
             // A selection of one operand, exact: the larger error of the two.
             PrimOp::Max | PrimOp::Min => Bound { mag: x.mag.max(y.mag), floor: 0.0, err: x.err.max(y.err) },
+            // A max over an axis selects one of its operand's elements, exact
+            // (D223): the operand's error; a mask has none.
+            PrimOp::MaxAxis { .. } | PrimOp::MinAxis { .. } => Bound { mag: x.mag, floor: 0.0, err: x.err },
             PrimOp::Add | PrimOp::Sub => {
                 // Errors add. This is the residual's rule, and the reason
                 // depth is affordable at all.
@@ -922,6 +934,9 @@ fn terms(
         PrimOp::Sum { axis } | PrimOp::Mean { axis } => axis_len(ty(0), axis),
         PrimOp::SumAll | PrimOp::MeanAll | PrimOp::SumSquares | PrimOp::SumTo => ratio(),
         PrimOp::Ein { .. } | PrimOp::DotVjpL | PrimOp::DotVjpR | PrimOp::MeanVjp { .. } => ratio(),
+        // The cotangents a window's adjoint adds into one position: at most
+        // one per position of the window.
+        PrimOp::WindowVjp(w) => axis_len(ty(1), &w.off),
         _ => Some(1.0),
     };
     k.filter(|x| x.is_finite() && *x >= 1.0).unwrap_or(DEFAULT_TERMS)

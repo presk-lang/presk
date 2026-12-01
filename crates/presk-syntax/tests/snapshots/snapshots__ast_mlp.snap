@@ -1,6 +1,5 @@
 ---
 source: crates/presk-syntax/tests/snapshots.rs
-assertion_line: 43
 expression: "format!(\"{program:#?}\")"
 ---
 Program {
@@ -88,6 +87,7 @@ Program {
                                 },
                             },
                         ),
+                        state: false,
                         span: 232..277,
                     },
                     Param {
@@ -129,6 +129,7 @@ Program {
                                 },
                             },
                         ),
+                        state: false,
                         span: 280..316,
                     },
                     Fn(

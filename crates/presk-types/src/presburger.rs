@@ -58,6 +58,15 @@ impl Constraint {
         vs
     }
 
+    /// As a static assertion writes it: `l <= r`, `l == r`, `e % k == 0`.
+    pub fn display(&self, name: &dyn Fn(DimVar) -> String) -> String {
+        match self {
+            Constraint::Eq(l, r) => format!("{} == {}", l.display(name), r.display(name)),
+            Constraint::Le(l, r) => format!("{} <= {}", l.display(name), r.display(name)),
+            Constraint::Divides(k, e) => format!("{} % {k} == 0", e.display(name)),
+        }
+    }
+
     pub fn subst(&self, map: &BTreeMap<DimVar, DimExpr>) -> Constraint {
         match self {
             Constraint::Eq(l, r) => Constraint::Eq(l.subst(map), r.subst(map)),
@@ -91,7 +100,97 @@ pub enum Validity {
 }
 
 /// Does `facts` entail `goal` for all assignments in ℕ?
+///
+/// A floor `⌊e / k⌋` of the goal or of the facts is read as a fresh
+/// variable `q` with its two defining facts `k·q ≤ e` and `e ≤ k·q + k − 1`
+/// (D222), which is exact over the integers: the procedure then sees linear
+/// forms only.
+/// Whether the facts entail the negation of `c`, so that no value they
+/// allow satisfies it: `a ≤ b` is negated as `b + 1 ≤ a`, which implies
+/// `a > b`; `a = b` is contradicted when the facts entail `a < b` or
+/// `a > b`. A divisibility is never shown contradictory, its negation not
+/// being a constraint of the fragment. Sound: `true` only when the facts
+/// and `c` have no common solution (plan 0.19.0 step 1, D222).
+pub fn contradicts(facts: &Facts, c: &Constraint) -> bool {
+    let one = DimExpr::nat(1);
+    let above = |l: &DimExpr, r: &DimExpr| entails(facts, &Constraint::Le(r.add(&one), l.clone())) == Validity::Valid;
+    match c {
+        Constraint::Le(l, r) => above(l, r),
+        Constraint::Eq(l, r) => above(l, r) || above(r, l),
+        Constraint::Divides(..) => false,
+    }
+}
+
 pub fn entails(facts: &Facts, goal: &Constraint) -> Validity {
+    if has_floors(goal) || facts.constraints.iter().any(has_floors) {
+        let mut ab = Abstraction::new(facts, goal);
+        let goal = ab.constraint(goal);
+        let mut fs = Facts { constraints: facts.constraints.iter().map(|c| ab.constraint(c)).collect() };
+        fs.constraints.extend(ab.defining);
+        return match entails_linear(&fs, &goal) {
+            Validity::Invalid(mut a) => {
+                a.retain(|v, _| !ab.atoms.values().any(|q| q == v));
+                Validity::Invalid(a)
+            }
+            other => other,
+        };
+    }
+    entails_linear(facts, goal)
+}
+
+fn has_floors(c: &Constraint) -> bool {
+    match c {
+        Constraint::Eq(l, r) | Constraint::Le(l, r) => !l.floors.is_empty() || !r.floors.is_empty(),
+        Constraint::Divides(_, e) => !e.floors.is_empty(),
+    }
+}
+
+/// The floors of a problem, each a fresh variable above every variable in
+/// it and above the divisibility rewriting's (`2_000_000` on), with their
+/// defining facts.
+struct Abstraction {
+    atoms: BTreeMap<crate::dim::Floor, DimVar>,
+    defining: Vec<Constraint>,
+    next: u32,
+}
+
+impl Abstraction {
+    fn new(facts: &Facts, goal: &Constraint) -> Abstraction {
+        let top = facts.constraints.iter().chain(std::iter::once(goal)).flat_map(|c| c.vars()).map(|v| v.0 + 1).max().unwrap_or(0);
+        Abstraction { atoms: BTreeMap::new(), defining: Vec::new(), next: top.max(2_000_000) }
+    }
+
+    fn expr(&mut self, e: &DimExpr) -> DimExpr {
+        let mut out = DimExpr { coeffs: e.coeffs.clone(), floors: BTreeMap::new(), constant: e.constant.clone() };
+        for (f, c) in &e.floors {
+            let q = match self.atoms.get(f) {
+                Some(q) => *q,
+                None => {
+                    let num = self.expr(&f.num);
+                    let q = DimVar(self.next);
+                    self.next += 1;
+                    let kq = DimExpr::var(q).scale(&rat(f.den as i64));
+                    self.defining.push(Constraint::Le(kq.clone(), num.clone()));
+                    self.defining.push(Constraint::Le(num, kq.add(&DimExpr::nat(f.den - 1))));
+                    self.atoms.insert(f.clone(), q);
+                    q
+                }
+            };
+            out = out.add(&DimExpr::var(q).scale(c));
+        }
+        out
+    }
+
+    fn constraint(&mut self, c: &Constraint) -> Constraint {
+        match c {
+            Constraint::Eq(l, r) => Constraint::Eq(self.expr(l), self.expr(r)),
+            Constraint::Le(l, r) => Constraint::Le(self.expr(l), self.expr(r)),
+            Constraint::Divides(k, e) => Constraint::Divides(*k, self.expr(e)),
+        }
+    }
+}
+
+fn entails_linear(facts: &Facts, goal: &Constraint) -> Validity {
     let (map, fresh) = rewriting(facts);
     let goal_r = goal.subst(&map);
     let facts_r: Vec<Constraint> = facts.constraints.iter().map(|c| c.subst(&map)).collect();
@@ -167,6 +266,26 @@ fn syntactic(goal: &Constraint, facts: &[Constraint]) -> bool {
             let d = r.sub(l);
             if nonneg(&d) {
                 return true;
+            }
+            // One fact `fl ≤ fr` may be needed: `r − l − c·(fr − fl)` with
+            // non-negative coefficients and constant, for some c > 0, gives
+            // r − l ≥ c·(fr − fl) ≥ 0 over ℕ. The goal a fact itself, `H ≥ 3`
+            // for `H + 2 ≥ 3`, or a bound rewritten by a divisibility
+            // (`12·v ≤ 1024`) (D222: an assumed assertion is such a fact).
+            for f in facts {
+                if let Constraint::Le(fl, fr) = f {
+                    let slack = fr.sub(fl);
+                    let mut cs = vec![rat(1)];
+                    for (v, e) in &slack.coeffs {
+                        let g = d.coeff(*v);
+                        if e.is_positive() && g.is_positive() {
+                            cs.push(g / e.clone());
+                        }
+                    }
+                    if cs.iter().any(|c| nonneg(&d.sub(&slack.scale(c)))) {
+                        return true;
+                    }
+                }
             }
             // One upper-bound fact `v ≤ b` (b constant) may be needed: substitute the bound.
             for f in facts {
@@ -264,41 +383,78 @@ fn counterexample(facts: &Facts, goal: &Constraint, _fresh: &[DimVar]) -> Option
 /// does not mention (they are independent of the goal by construction), so
 /// that the witness satisfies *every* fact. `None` when no small extension
 /// works: the caller then answers `Unknown` rather than `Invalid`.
+///
+/// The variables left are searched group by group, a group being the
+/// variables that facts connect once the witness's are fixed: a fact
+/// mentions one group at most, so the groups are independent and each is
+/// searched alone. A file's static assertions are facts of the whole file
+/// (D222), most on the type parameters of modules that have nothing to do
+/// with each other; one search over all of them at once took a time
+/// exponential in their number, YOLO11-L's twenty-odd assertions more than
+/// an hour (plan 0.19.0 step 5, D226).
 fn complete(facts: &Facts, mut a: BTreeMap<DimVar, Rational>) -> Option<BTreeMap<DimVar, Rational>> {
     let mut rest: Vec<DimVar> = facts.constraints.iter().flat_map(|c| c.vars()).filter(|v| !a.contains_key(v)).collect();
     rest.sort();
     rest.dedup();
-    if rest.is_empty() {
-        return if facts.holds(&a) { Some(a) } else { None };
+    // Union-find over the variables left, joined by the facts that mention
+    // two of them or more.
+    let mut parent: BTreeMap<DimVar, DimVar> = rest.iter().map(|v| (*v, *v)).collect();
+    fn root(parent: &mut BTreeMap<DimVar, DimVar>, v: DimVar) -> DimVar {
+        let p = parent[&v];
+        if p == v {
+            return v;
+        }
+        let r = root(parent, p);
+        parent.insert(v, r);
+        r
     }
-    let bound: u64 = match rest.len() {
-        1 => 4096,
-        2 => 256,
-        3 => 48,
-        _ => 8,
-    };
-    let mut idx = vec![0u64; rest.len()];
-    loop {
-        for (i, v) in rest.iter().enumerate() {
-            a.insert(*v, rat(idx[i] as i64));
-        }
-        if facts.holds(&a) {
-            return Some(a);
-        }
-        let mut i = 0;
-        loop {
-            if i == idx.len() {
-                return None;
-            }
-            idx[i] += 1;
-            if idx[i] > bound {
-                idx[i] = 0;
-                i += 1;
-            } else {
-                break;
+    for c in &facts.constraints {
+        let vs: Vec<DimVar> = c.vars().into_iter().filter(|v| parent.contains_key(v)).collect();
+        for w in vs.iter().skip(1) {
+            let (x, y) = (root(&mut parent, vs[0]), root(&mut parent, *w));
+            if x != y {
+                parent.insert(x, y);
             }
         }
     }
+    let mut groups: BTreeMap<DimVar, Vec<DimVar>> = BTreeMap::new();
+    for v in &rest {
+        let r = root(&mut parent, *v);
+        groups.entry(r).or_default().push(*v);
+    }
+    for group in groups.values() {
+        // The facts this group's values decide: those that mention it.
+        let local: Vec<&Constraint> = facts.constraints.iter().filter(|c| c.vars().iter().any(|v| group.contains(v))).collect();
+        let bound: u64 = match group.len() {
+            1 => 4096,
+            2 => 256,
+            3 => 48,
+            _ => 8,
+        };
+        let mut idx = vec![0u64; group.len()];
+        'search: loop {
+            for (i, v) in group.iter().enumerate() {
+                a.insert(*v, rat(idx[i] as i64));
+            }
+            if local.iter().all(|c| c.holds(&a) == Some(true)) {
+                break 'search;
+            }
+            let mut i = 0;
+            loop {
+                if i == idx.len() {
+                    return None;
+                }
+                idx[i] += 1;
+                if idx[i] > bound {
+                    idx[i] = 0;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if facts.holds(&a) { Some(a) } else { None }
 }
 
 /// Convenience for error messages: render an assignment as `D = 768, H = 7`,
@@ -343,6 +499,34 @@ mod tests {
         assert!(matches!(entails(&Facts::default(), &Constraint::Le(DimExpr::nat(1), v(0))), Validity::Invalid(_)));
     }
 
+    /// A strided window's length is at least one (D222): `⌊(H − 1)/2⌋ + 1 ≥
+    /// 1` holds under `1 ≤ H`, and fails at `H = 0` without it.
+    #[test]
+    fn floors() {
+        let len = v(0).sub(&DimExpr::nat(1)).floor_div(2).add(&DimExpr::nat(1));
+        let goal = Constraint::Le(DimExpr::nat(1), len.clone());
+        match entails(&Facts::default(), &goal) {
+            Validity::Invalid(a) => assert_eq!(a.get(&DimVar(0)), Some(&rat(0)), "{a:?}"),
+            other => panic!("{other:?}"),
+        }
+        // A floor is a natural in its canonical form: `0 ≤ ⌊(H + 1)/2⌋`.
+        assert_eq!(entails(&Facts::default(), &Constraint::Le(DimExpr::nat(0), v(0).add(&DimExpr::nat(1)).floor_div(2))), Validity::Valid);
+        // ⌊H/2⌋ ≤ H and 2·⌊H/2⌋ ≤ H have no counterexample (the procedure
+        // is incomplete: it does not combine the defining facts).
+        assert!(!matches!(entails(&Facts::default(), &Constraint::Le(v(0).floor_div(2), v(0))), Validity::Invalid(_)));
+        assert!(!matches!(entails(&Facts::default(), &Constraint::Le(v(0).floor_div(2).scale(&rat(2)), v(0))), Validity::Invalid(_)));
+        // The facts a goal's floor needs are its own: `⌊(H − 1)/2⌋ ≥ 0`
+        // fails at H = 0, where the floor is −1.
+        assert!(matches!(entails(&Facts::default(), &Constraint::Le(DimExpr::nat(0), v(0).sub(&DimExpr::nat(1)).floor_div(2))), Validity::Invalid(_)));
+        // H ≤ 2·⌊H/2⌋ fails at H = 1.
+        assert!(matches!(entails(&Facts::default(), &Constraint::Le(v(0), v(0).floor_div(2).scale(&rat(2)))), Validity::Invalid(_)));
+        // Under 2 | H no counterexample exists: H = 2·H′ forces ⌊H/2⌋ = H′.
+        let mut f = Facts::default();
+        f.push(Constraint::Divides(2, v(0)));
+        let e = Constraint::Eq(v(0), v(0).floor_div(2).scale(&rat(2)));
+        assert!(!matches!(entails(&f, &e), Validity::Invalid(_)));
+    }
+
     #[test]
     fn divisibility() {
         let f = Facts::default();
@@ -356,5 +540,28 @@ mod tests {
         // D/12 * 12 = D under 12 | D
         let hd = v(0).div(&DimExpr::nat(12)).unwrap();
         assert_eq!(entails(&f, &Constraint::Eq(hd.scale(&rat(12)), v(0))), Validity::Valid);
+    }
+
+    #[test]
+    fn many_unrelated_facts() {
+        // Twenty facts `1 ≤ vᵢ` on unrelated variables, as a file's modules
+        // assert their type parameters, and two joined by one fact: the
+        // witness against a goal on another variable is found group by
+        // group, at once, and satisfies every fact (D226; one search over
+        // all of them took hours).
+        let mut f = Facts::default();
+        for i in 1..=20 {
+            f.push(Constraint::Le(DimExpr::nat(1), v(i)));
+        }
+        f.push(Constraint::Le(DimExpr::nat(7), v(21).add(&v(22))));
+        let t = std::time::Instant::now();
+        match entails(&f, &Constraint::Le(DimExpr::nat(1), v(0))) {
+            Validity::Invalid(a) => {
+                assert!(f.holds(&a));
+                assert_eq!(a[&DimVar(0)], rat(0));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(t.elapsed().as_secs() < 5);
     }
 }

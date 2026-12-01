@@ -1,0 +1,18 @@
+---
+source: crates/presk-types/tests/check.rs
+expression: "render_all(&diags, &sm, false)"
+input_file: examples/tests/diag/shape_module_assert.psk
+---
+[E1004] Error: this call does not satisfy `N >= 3`, a static assertion of the module `Conv`
+    ,-[ examples/tests/diag/shape_module_assert.psk:20:13 ]
+    |
+  8 |   static assert N >= 3
+    |   ^^^^^^^^^^|^^^^^^^^^  
+    |             `----------- asserted here
+    | 
+ 20 |     let z = narrow.apply(y)
+    |             ^^^^^^^|^^^^^^^  
+    |                    `--------- at this call it reads `3 <= 2`, which is false
+    | 
+    | Note: an assertion on a module's type parameters is a fact of the module, and an obligation at every call that instantiates them
+----'

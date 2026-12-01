@@ -287,6 +287,17 @@ pub fn lower_planned(op: &PrimOp, ins: &[Operand], dtype: Dtype, order: Reductio
             _ => Err(format!("slice_vjp {axis}: bounds not resolved to numbers")),
         },
         PrimOp::Concat { axis } => concat(axis, ins, dtype),
+        // A window's numbers reach a kernel as numbers too (D222).
+        PrimOp::Window(w) => match window_numbers(w) {
+            Some(g) => window(w, g, ins, dtype),
+            None => Err(format!("{}: its length or padding not resolved to numbers", op.name())),
+        },
+        PrimOp::MaxAxis { axis } | PrimOp::MinAxis { axis } | PrimOp::MaxIndicator { axis } | PrimOp::MinIndicator { axis } => extremum(op, axis, ins, dtype),
+        PrimOp::Repeat { axis, n } => repeat(axis, *n as usize, ins, dtype),
+        PrimOp::WindowVjp(w) => match window_numbers(w) {
+            Some(g) => window_vjp(w, g, ins, dtype),
+            None => Err(format!("{}: its length or padding not resolved to numbers", op.name())),
+        },
         PrimOp::SplitHeads { h, hd } => split_heads(*h as usize, *hd as usize, ins, dtype),
         PrimOp::MergeHeads { h, hd } => merge_heads(*h as usize, *hd as usize, ins, dtype),
         PrimOp::SumTo => sum_to(ins, dtype),
@@ -1569,6 +1580,184 @@ fn slice(axis: &str, lo: usize, hi: usize, ins: &[Operand], dtype: Dtype) -> Res
     Ok(Lowered { kernel: kern, out_axes: out, out_kind: kind, out_bound: 0 })
 }
 
+/// A window's length, stride, dilation and padding, when they are numbers.
+fn window_numbers(w: &presk_core::ir::Window) -> Option<[usize; 5]> {
+    Some([w.k.as_nat()? as usize, w.stride as usize, w.dilation as usize, w.pad.0.as_nat()? as usize, w.pad.1.as_nat()? as usize])
+}
+
+/// The input position `s·i + d·k − p0` element `(i, k)` of a window reads,
+/// affine in the two loop variables, a factor of one and a shift of zero
+/// left out.
+fn window_source(i: usize, k: usize, [_, s, d, p0, _]: [usize; 5]) -> Expr {
+    let scaled = |v: usize, c: usize| if c == 1 { Expr::Iv(v) } else { bin(BinOp::IMul, Expr::Iv(v), Expr::I(c as i64)) };
+    let at = bin(BinOp::IAdd, scaled(i, s), scaled(k, d));
+    if p0 == 0 { at } else { bin(BinOp::IAdd, at, Expr::I(-(p0 as i64))) }
+}
+
+/// `then` under the guard `0 ≤ j < n` (D222), as integer comparisons: a
+/// padded position is never loaded. A bound the window cannot cross is not
+/// tested: `j ≥ 0` without a padding before the axis, `j < n` when its
+/// last position, `s·(len − 1) + d·(K − 1) − p0`, is inside it. A window
+/// without padding has no guard.
+fn guarded(j: &Expr, n: usize, len: usize, [k, s, d, p0, _]: [usize; 5], then: Vec<Stmt>) -> Vec<Stmt> {
+    let mut body = then;
+    if s * (len - 1) + d * (k - 1) >= n + p0 {
+        body = vec![Stmt::If { cond: Expr::ICmp(CmpOp::Lt, Box::new(j.clone()), Box::new(Expr::I(n as i64))), then: body }];
+    }
+    if p0 > 0 {
+        body = vec![Stmt::If { cond: Expr::ICmp(CmpOp::Ge, Box::new(j.clone()), Box::new(Expr::I(0))), then: body }];
+    }
+    body
+}
+
+/// The output length of a window over an axis of `n`, `None` when it has
+/// no position.
+fn window_len(n: usize, [k, s, d, p0, p1]: [usize; 5]) -> Option<usize> {
+    let span = (n + p0 + p1).checked_sub(d * (k - 1) + 1)?;
+    Some(span / s + 1)
+}
+
+/// `window(axis a, off: K, …, x)` (plan 0.19.0 step 1, D222): a copy, each
+/// element of the result `x` at `s·i + d·k − p0` along the axis, or zero,
+/// the zero stored first and the guarded load over it. It materializes the
+/// window, as a slice is: reading it inside the contraction that consumes
+/// it is fast convolution's, the multi-axis contraction tile (plan §9).
+fn window(w: &presk_core::ir::Window, g: [usize; 5], ins: &[Operand], dtype: Dtype) -> Result<Lowered> {
+    let t = tensor_in(ins, 0, "window")?;
+    let p = axis_pos(&t.axes, &w.axis)?;
+    let n = t.axes[p].len;
+    let len = window_len(n, g).ok_or_else(|| format!("window {}: no position in an axis of {n}", w.axis))?;
+    let mut out = t.axes.clone();
+    out[p].len = len;
+    out.insert(p + 1, Axis { name: Some(w.off.clone()), len: g[0] });
+    let mut bd = B::new();
+    let ov = bd.loops(&dims(&out));
+    let j = window_source(ov[p], ov[p + 1], g);
+    let mut src: Vec<Expr> = ivs(&ov);
+    src.remove(p + 1);
+    src[p] = j.clone();
+    // A mask's window (D223, question 88) moves its codes, `false` (0) in
+    // the padding.
+    let mask = t.kind == BufKind::Idx;
+    let copy = if mask { Stmt::StoreI { buf: 1, index: ivs(&ov), value: Expr::LoadI(0, src) } } else { Stmt::Store { buf: 1, index: ivs(&ov), value: load(0, src) } };
+    let mut body = guarded(&j, n, len, g, vec![copy.clone()]);
+    if body != [copy] {
+        body.insert(0, if mask { Stmt::StoreI { buf: 1, index: ivs(&ov), value: Expr::I(0) } } else { Stmt::Store { buf: 1, index: ivs(&ov), value: f(0.0) } });
+    }
+    let kind = if mask { BufKind::Idx } else { BufKind::Real };
+    let kern = kernel(presk_core::PrimOp::Window(w.clone()).name(), dtype, ins, &out, kind, &bd, nest(&ov, &dims(&out), body));
+    if mask { done_idx(kern, out, 2) } else { done(kern, out) }
+}
+
+/// `max axis a`, `min axis a` and the indicators of their positions (plan
+/// 0.19.0 §3.2, D223), plain or with a mask that broadcasts into the
+/// operand. The elementwise `max` folded along the axis, `acc = acc > x ?
+/// acc : x`, so that the later position gives the value at a tie, a zero's
+/// sign included; with a mask over the positions it allows, `0` (and an
+/// indicator of zeros) along a row it empties, as the masked softmax gives
+/// its zeros there. Exact: a selection rounds nothing, so every executor
+/// has these bits.
+fn extremum(op: &PrimOp, axis: &str, ins: &[Operand], dtype: Dtype) -> Result<Lowered> {
+    let t = tensor_in(ins, 0, "max")?;
+    let p = axis_pos(&t.axes, axis)?;
+    let map = match ins.get(1) {
+        Some(m) => Some(align(&m.axes, &t.axes).ok_or_else(|| format!("{}: the mask {} does not broadcast into {}", op.name(), show(&m.axes), show(&t.axes)))?),
+        None => None,
+    };
+    let largest = matches!(op, PrimOp::MaxAxis { .. } | PrimOp::MaxIndicator { .. });
+    let indicator = matches!(op, PrimOp::MaxIndicator { .. } | PrimOp::MinIndicator { .. });
+    let mut outer = t.axes.clone();
+    let n = outer.remove(p).len;
+    let mut bd = B::new();
+    let ov = bd.loops(&dims(&outer));
+    let k = bd.iv();
+    let (acc, first, take) = (bd.sv(), bd.sv(), bd.sv());
+    let best = bd.si();
+    let full = |i: Expr| -> Vec<Expr> {
+        let mut v = ivs(&ov);
+        v.insert(p, i);
+        v
+    };
+    let at = full(Expr::Iv(k));
+    let x = || load(0, at.clone());
+    let keeps = || cmp(if largest { CmpOp::Gt } else { CmpOp::Lt }, Expr::Sv(acc), x());
+    let allowed = |m: &[usize]| Expr::ICmp(CmpOp::Gt, Box::new(Expr::LoadI(1, m.iter().map(|q| at[*q].clone()).collect())), Box::new(Expr::I(0)));
+    let mut body = vec![Stmt::Set { var: acc, value: if map.is_some() { f(0.0) } else { load(0, full(Expr::I(0))) } }, Stmt::Set { var: first, value: f(1.0) }, Stmt::SetI { var: best, value: Expr::I(0) }];
+    // `take`: 1 where the position gives the running value.
+    let step = match &map {
+        None => select(keeps(), f(0.0), f(1.0)),
+        Some(m) => select(allowed(m), select(cmp(CmpOp::Gt, Expr::Sv(first), f(0.5)), f(1.0), select(keeps(), f(0.0), f(1.0))), f(0.0)),
+    };
+    let mut lp = vec![Stmt::Set { var: take, value: step }];
+    if indicator {
+        lp.push(Stmt::If { cond: cmp(CmpOp::Gt, Expr::Sv(take), f(0.5)), then: vec![Stmt::Set { var: acc, value: x() }, Stmt::SetI { var: best, value: Expr::Iv(k) }] });
+    } else {
+        lp.push(Stmt::Set { var: acc, value: select(cmp(CmpOp::Gt, Expr::Sv(take), f(0.5)), x(), Expr::Sv(acc)) });
+    }
+    if let Some(m) = &map {
+        lp.push(Stmt::Set { var: first, value: select(allowed(m), f(0.0), Expr::Sv(first)) });
+    }
+    body.push(Stmt::For { var: k, bound: n, body: lp });
+    let (out, kern_body) = if indicator {
+        let hit = select(Expr::ICmp(CmpOp::Eq, Box::new(Expr::Iv(k)), Box::new(Expr::Si(best))), f(1.0), f(0.0));
+        let value = if map.is_some() { select(cmp(CmpOp::Gt, Expr::Sv(first), f(0.5)), f(0.0), hit) } else { hit };
+        body.push(Stmt::For { var: k, bound: n, body: vec![Stmt::Store { buf: ins.len(), index: at.clone(), value }] });
+        (t.axes.clone(), body)
+    } else {
+        body.push(Stmt::Store { buf: ins.len(), index: ivs(&ov), value: Expr::Sv(acc) });
+        (outer.clone(), body)
+    };
+    let kern_body = if n == 0 { vec![] } else { nest(&ov, &dims(&outer), kern_body) };
+    let name = if map.is_some() { format!("{} where", op.name()) } else { op.name() };
+    let kern = kernel(name, dtype, ins, &out, BufKind::Real, &bd, kern_body);
+    done(kern, out)
+}
+
+/// `repeat(axis a, n, x)` (plan 0.19.0 §3.3, D223): element `n·i + r` of
+/// the axis is element `i` of `x`'s, every element of the result written
+/// once, by the pair of loops `i, r`: no integer division.
+fn repeat(axis: &str, n: usize, ins: &[Operand], dtype: Dtype) -> Result<Lowered> {
+    let t = tensor_in(ins, 0, "repeat")?;
+    let p = axis_pos(&t.axes, axis)?;
+    let mut out = t.axes.clone();
+    out[p].len *= n;
+    let mut bd = B::new();
+    let mut lens = dims(&t.axes);
+    lens.insert(p + 1, n);
+    let lv = bd.loops(&lens);
+    let mut src = ivs(&lv);
+    src.remove(p + 1);
+    let mut dst = src.clone();
+    dst[p] = bin(BinOp::IAdd, bin(BinOp::IMul, Expr::Iv(lv[p]), Expr::I(n as i64)), Expr::Iv(lv[p + 1]));
+    let body = nest(&lv, &lens, vec![Stmt::Store { buf: 1, index: dst, value: load(0, src) }]);
+    let kern = kernel(format!("repeat {axis}, {n}"), dtype, ins, &out, BufKind::Real, &bd, body);
+    done(kern, out)
+}
+
+/// `(template, ct)`: the overlap-add (D222). Zeros of the template's shape,
+/// then every element of the cotangent in its row-major order added into
+/// the position it was read from, each addition a sum's (`Accum`).
+fn window_vjp(w: &presk_core::ir::Window, g: [usize; 5], ins: &[Operand], dtype: Dtype) -> Result<Lowered> {
+    let (tmpl, ct) = (tensor_in(ins, 0, "window_vjp")?, tensor_in(ins, 1, "window_vjp")?);
+    let p = axis_pos(&tmpl.axes, &w.axis)?;
+    let n = tmpl.axes[p].len;
+    let len = window_len(n, g).ok_or_else(|| format!("window_vjp {}: no position in an axis of {n}", w.axis))?;
+    if ct.axes.len() != tmpl.axes.len() + 1 || ct.axes[p].len != len || ct.axes[p + 1].len != g[0] {
+        return Err(format!("window_vjp {}: a cotangent of {} into {}", w.axis, show(&ct.axes), show(&tmpl.axes)));
+    }
+    let mut bd = B::new();
+    let mut body = zero_fill(&mut bd, 2, &tmpl.axes);
+    let cv = bd.loops(&dims(&ct.axes));
+    let j = window_source(cv[p], cv[p + 1], g);
+    let mut dst: Vec<Expr> = ivs(&cv);
+    dst.remove(p + 1);
+    dst[p] = j.clone();
+    let add = Stmt::Store { buf: 2, index: dst.clone(), value: bin(BinOp::Accum, load(2, dst), load(1, ivs(&cv))) };
+    body.extend(nest(&cv, &dims(&ct.axes), guarded(&j, n, len, g, vec![add])));
+    let kern = kernel(presk_core::PrimOp::WindowVjp(w.clone()).name(), dtype, ins, &tmpl.axes, BufKind::Real, &bd, body);
+    done(kern, tmpl.axes.clone())
+}
+
 /// `(template, ct)`: zeros of the template's shape, `ct` at the elements
 /// `lo` to `hi − 1` of the axis.
 fn slice_vjp(axis: &str, lo: usize, hi: usize, ins: &[Operand], dtype: Dtype) -> Result<Lowered> {
@@ -1743,6 +1932,16 @@ pub fn one_hot(out: &[Axis], dtype: Dtype) -> Lowered {
 }
 
 /// A constant fill (`zeros`, `ones`).
+/// A mask of `true` (D223): the positions a pool's window reads before it
+/// is padded.
+pub fn fill_true(axes: &[Axis], dtype: Dtype) -> Lowered {
+    let mut bd = B::new();
+    let iv = bd.loops(&dims(axes));
+    let body = nest(&iv, &dims(axes), vec![Stmt::StoreI { buf: 0, index: ivs(&iv), value: Expr::I(1) }]);
+    let kern = kernel("ones", dtype, &[], axes, BufKind::Idx, &bd, body);
+    Lowered { kernel: kern, out_axes: axes.to_vec(), out_kind: BufKind::Idx, out_bound: 2 }
+}
+
 pub fn fill(name: &str, axes: &[Axis], value: f64, dtype: Dtype) -> Lowered {
     let mut bd = B::new();
     let iv = bd.loops(&dims(axes));

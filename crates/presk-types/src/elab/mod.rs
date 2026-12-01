@@ -19,7 +19,7 @@ use presk_syntax::ast::{self, ConfigItem, Program};
 use presk_syntax::{Diagnostic, FileId, SourceMap, Span, parse_file};
 
 use crate::dim::{DimExpr, DimVar};
-use crate::presburger::Facts;
+use crate::presburger::{Constraint, Facts};
 use crate::ty::{InstId, ModRef, ModuleId, ParamsTree, Ty};
 
 pub use dump::dump;
@@ -69,16 +69,44 @@ pub struct Unit {
     pub optimizers: IndexMap<String, Vec<ConfigItem>>,
     pub training: Vec<(Vec<ConfigItem>, Span)>,
     pub inference: Vec<(Vec<ConfigItem>, Span)>,
-    /// `static assert`s, with whether they were discharged.
-    pub asserts: Vec<(Span, bool)>,
+    /// `static assert`s, with how each was decided.
+    pub asserts: Vec<(Span, Asserted)>,
     pub ast: Program,
 }
 
+/// How a `static assert` was decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asserted {
+    /// Entailed by the facts before it (or true of the constants).
+    Proved,
+    /// Symbolic, not entailed, not contradicted: taken as a fact of its file.
+    Assumed,
+    /// False of the constants, contradicting the facts, or refused.
+    Failed,
+}
+
+/// A symbolic assertion taken as a fact without proof (D222).
+#[derive(Clone, Debug)]
+pub struct Assumption {
+    pub unit: UnitId,
+    pub fact: Constraint,
+    pub span: Span,
+    /// Its condition as written, `H >= 3`.
+    pub text: String,
+    /// The module whose member it is, an assertion on its type parameters
+    /// (D224), or `None` for a file's.
+    pub module: Option<String>,
+}
+
+/// A leaf of a module's tree: a `param`, or a `state` (plan 0.19.0 step
+/// 3, D224), which the gradient does not reach and no optimizer updates.
+/// Both are leaves of `params M` in the order of the declarations.
 #[derive(Clone, Debug)]
 pub struct ParamDef {
     pub name: String,
     pub ty: Ty,
     pub init: Option<ast::Expr>,
+    pub state: bool,
     pub span: Span,
 }
 
@@ -144,8 +172,15 @@ pub struct ElabProgram {
     pub insts: Vec<ModuleInst>,
     pub fns: Vec<FnSig>,
     pub dims: Vec<DimInfo>,
-    /// Bounds of `dim` declarations and discharged symbolic assertions.
+    /// Bounds of `dim` declarations and symbolic assertions, proved or
+    /// assumed.
     pub facts: Facts,
+    /// The symbolic assertions the other facts do not entail, taken as facts
+    /// of their file (the reference's requirement "Static assertions"):
+    /// assumed where the program is checked, an obligation at every call
+    /// that replaces their dimensions and at the run's dimensions (plan
+    /// 0.19.0 step 1, D222).
+    pub assumed: Vec<Assumption>,
     /// Number of prefix variables allocated (`...` of signatures).
     pub prefixes: u32,
 }
@@ -179,6 +214,36 @@ impl ElabProgram {
     /// The substitution of a module's type parameters by an instance's arguments.
     pub fn inst_subst(&self, def: ModuleId, args: &[DimExpr]) -> BTreeMap<DimVar, DimExpr> {
         self.module(def).typarams.iter().copied().zip(args.iter().cloned()).collect()
+    }
+
+    /// The paths of the state leaves of `params M` (plan 0.19.0 step 3,
+    /// D224), dotted as [`ParamsTree::leaves`] writes them and in its
+    /// order: a state under a stack is one stacked leaf.
+    pub fn state_paths(&self, m: &ModRef) -> Vec<String> {
+        let mut out = Vec::new();
+        self.state_paths_in(m, "", &mut out);
+        out
+    }
+
+    fn state_paths_in(&self, m: &ModRef, prefix: &str, out: &mut Vec<String>) {
+        let join = |n: &str| if prefix.is_empty() { n.to_string() } else { format!("{prefix}.{n}") };
+        match m {
+            ModRef::Inst { def, .. } => {
+                let def = self.module(*def);
+                for p in def.params.iter().filter(|p| p.state) {
+                    out.push(join(&p.name));
+                }
+                for u in &def.uses {
+                    self.state_paths_in(&u.module, &join(&u.name), out);
+                }
+            }
+            ModRef::Stack { inner, .. } => self.state_paths_in(inner, prefix, out),
+            ModRef::Compose(parts) => {
+                for (i, p) in parts.iter().enumerate() {
+                    self.state_paths_in(p, &join(&format!("_{i}")), out);
+                }
+            }
+        }
     }
 
     /// The parameter tree denoted by `params M`.
@@ -222,7 +287,7 @@ pub struct Options {
 pub fn elaborate(sm: &mut SourceMap, file: FileId, main_ast: Program, opts: &Options) -> (ElabProgram, Vec<Diagnostic>) {
     let mut e = Elaborator {
         sm,
-        prog: ElabProgram { units: vec![], main: 0, modules: vec![], insts: vec![], fns: vec![], dims: vec![], facts: Facts::default(), prefixes: 0 },
+        prog: ElabProgram { units: vec![], main: 0, modules: vec![], insts: vec![], fns: vec![], dims: vec![], facts: Facts::default(), assumed: vec![], prefixes: 0 },
         diags: vec![],
         loading: vec![],
         opts,
@@ -354,9 +419,9 @@ impl<'a> Elaborator<'a> {
         self.error(Diagnostic::error("E1008", format!("duplicate {what} `{}`", name.name)).label(name.span, "already defined in this file"));
     }
 
-    /// Declarations of a unit, in dependency order: consts, dims, type
-    /// aliases, effects, modules (registered first, then elaborated), fns,
-    /// models, config blocks, and finally the static assertions.
+    /// Declarations of a unit, in dependency order: consts, dims, the static
+    /// assertions, type aliases, effects, modules (registered first, then
+    /// elaborated), fns, models, config blocks.
     fn declare_all(&mut self, id: UnitId, decls: &[ast::Decl], is_main: bool) {
         for d in decls {
             match d {
@@ -370,6 +435,15 @@ impl<'a> Elaborator<'a> {
                 if !self.prog.units.iter().any(|u| u.consts.contains_key(name)) {
                     self.error(Diagnostic::error("E1011", format!("`--const {name}` names no `const` of this file or its imports")));
                 }
+            }
+        }
+        // The static assertions, once the constants and dimensions they name
+        // are declared and before the types, which see the facts they add
+        // (D222; until then they were decided last).
+        for d in decls {
+            if let ast::Decl::StaticAssert { cond, span } = d {
+                let how = self.static_assert(id, cond, *span);
+                self.prog.units[id].asserts.push((*span, how));
             }
         }
         for d in decls {
@@ -432,12 +506,6 @@ impl<'a> Elaborator<'a> {
                 ast::Decl::Training { items, span } => self.prog.units[id].training.push((items.clone(), *span)),
                 ast::Decl::Inference { items, span } => self.prog.units[id].inference.push((items.clone(), *span)),
                 _ => {}
-            }
-        }
-        for d in decls {
-            if let ast::Decl::StaticAssert { cond, span } = d {
-                let ok = self.static_assert(id, cond, *span);
-                self.prog.units[id].asserts.push((*span, ok));
             }
         }
     }

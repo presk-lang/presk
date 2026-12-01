@@ -1,0 +1,70 @@
+-- `max` and `min` over an axis, `max_pool` and `repeat` (plan 0.19.0 step 2,
+-- D223): ResNet-50's max pool (3 × 3, stride 2, TensorFlow's padding
+-- `(0, 1)`), YOLO11's (5 × 5, stride 1, padded `(2, 2)`, twice in a row as
+-- its SPPF block applies it), a dilated pool, YOLO's nearest upsampling by
+-- 2, a max and a min over an axis, and a running max over a causal mask.
+-- Every max reads a value the parameters reach, so the gradient goes to the
+-- position of each max. AD against central finite differences
+-- (presk-interp/tests/run.rs); every executor's bits
+-- (presk-cranelift/tests/native.rs, `make c-conformance`); the PyTorch
+-- export's conformance (presk-cli/tests/export.rs).
+dim B
+dim T
+
+module Pool {
+  param s : ℝ[ch: 2]  init = normal(std = 1.0)
+
+  -- Along h, ⌊(7 + 1 − 3)/2⌋ + 1 = 3 positions; along w, ⌊(6 + 1 − 3)/2⌋
+  -- + 1 = 3. The last position of each reads the padding and two elements.
+  fn apply(x : ℝ[batch: B, ch: 2, h: 7, w: 6]) -> ℝ[batch: B, ch: 2, h: 3, w: 3] =
+    let z = tanh(ein[batch, ch, h, w](x * s))
+    max_pool(axis h, kh: 3, stride = 2, pad = (0, 1), max_pool(axis w, kw: 3, stride = 2, pad = (0, 1), z))
+}
+
+-- 5 × 5 at stride 1 padded (2, 2): the map keeps its size.
+fn pool(y : ℝ[batch: B, ch: 2, h: 4, w: 5]) -> ℝ[batch: B, ch: 2, h: 4, w: 5] =
+  max_pool(axis h, kh: 5, pad = (2, 2), max_pool(axis w, kw: 5, pad = (2, 2), y))
+
+module Spp {
+  param s : ℝ[ch: 2]          init = normal(std = 1.0)
+  param k : ℝ[out: 2, ch: 4]  init = normal(std = 1.0)
+
+  -- Two pools in a row, then a pool of 2 at dilation 2 padded (1, 1),
+  -- ⌊(5 + 2 − 2 − 1)/1⌋ + 1 = 5 positions; the two maps joined along the
+  -- channels, mixed, and upsampled by 2 along both axes.
+  fn apply(x : ℝ[batch: B, ch: 2, h: 4, w: 5]) -> ℝ[batch: B, out: 2, h: 8, w: 10] =
+    let z = ein[batch, ch, h, w](x * s)
+    let y1 = pool(z)
+    let y2 = max_pool(axis w, kw: 2, dilation = 2, pad = (1, 1), pool(y1))
+    let c = ein[batch, out, h, w](concat(axis ch, y1, y2) * k)
+    repeat(axis h, 2, repeat(axis w, 2, c))
+}
+
+module Extrema {
+  param q : ℝ[d: 3]  init = normal(std = 1.0)
+
+  -- The largest and the smallest feature at each position, and at each
+  -- position the largest score up to it, over a causal mask.
+  fn apply(x : ℝ[batch: B, seq: T, d: 3]) -> ℝ[batch: B, seq: T] =
+    let h = tanh(ein[batch, seq, d](x * q))
+    let s = ein[batch, seq, seq2](h * x)
+    max(axis seq2, s, where = causal_mask(seq: T)) + max(axis d, h) - min(axis d, h)
+}
+
+module Net {
+  use pool : Pool
+  use spp : Spp
+  use ext : Extrema
+
+  fn apply(x : ℝ[batch: B, ch: 2, h: 7, w: 6], y : ℝ[batch: B, ch: 2, h: 4, w: 5], u : ℝ[batch: B, seq: T, d: 3]) -> ℝ[] =
+    let a = pool.apply(x)
+    let b = spp.apply(y)
+    let c = ext.apply(u)
+    mean(a * a) + mean(b * b) + mean(c * c)
+}
+
+fn loss(θ : params Net, x : ℝ[batch: B, ch: 2, h: 7, w: 6], y : ℝ[batch: B, ch: 2, h: 4, w: 5], u : ℝ[batch: B, seq: T, d: 3]) -> ℝ[] =
+  Net.apply(θ, x, y, u)
+
+fn loss_grad(θ : params Net, x : ℝ[batch: B, ch: 2, h: 7, w: 6], y : ℝ[batch: B, ch: 2, h: 4, w: 5], u : ℝ[batch: B, seq: T, d: 3]) -> params Net =
+  grad(λ θ. loss(θ, x, y, u))(θ)

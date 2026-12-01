@@ -13,3 +13,13 @@ examples/spec/rope/rope.psk|attention2|--dim B=2 --dim T=8
 examples/spec/rope/rope.psk|attention3|--dim B=2 --dim T=8
 examples/spec/concat/concat.psk|loss|--dim B=2 --dim T=8
 examples/spec/concat/concat.psk|loss_grad|--dim B=2 --dim T=8
+examples/tests/data/window_grad.psk|Seq.apply|--dim B=2
+examples/tests/data/window_grad.psk|Image.apply|--dim B=2
+examples/tests/data/window_grad.psk|loss_grad|--dim B=2
+examples/tests/data/pool_grad.psk|Pool.apply|--dim B=2 --dim T=4
+examples/tests/data/pool_grad.psk|Spp.apply|--dim B=2 --dim T=4
+examples/tests/data/pool_grad.psk|Extrema.apply|--dim B=2 --dim T=4
+examples/tests/data/pool_grad.psk|loss_grad|--dim B=2 --dim T=4
+examples/tests/train/bn_sgd.psk|Reg.apply|--dim B=4
+examples/tests/train/bn_sgd.psk|loss_grad|--dim B=4
+examples/tests/train/bn_sgd.psk|sgd.step|--dim B=4

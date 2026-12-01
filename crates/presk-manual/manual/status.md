@@ -2224,7 +2224,8 @@ the CPU, which 0.18.0 announced as 0.18.1's, is version 0.18.2's.
 
 ## Version 0.18.2
 
-Version `0.18.2` (D219, D220), done on 2026-11-19. Opened 2026-11-17 (D214): plan
+Version `0.18.2` (D219, D220), done on 2026-11-19, tagged `v0.18.2` the same
+day on `601158f` and published. Opened 2026-11-17 (D214): plan
 `presk-specs/implementation/presk-plan-0.18.2.md` (presk-specs !118).
 Binary16 (`f16`) and `e8m15` on the CPU: the native backend, the LLVM
 backend and the C export run a realization that stores values in them,
@@ -2291,3 +2292,99 @@ crate's functions, the C tests on Apple's clang and on macOS under GCC).
   formats and affine formats stay emulated by the kernel interpreter.
 - Binary16's products in a wider sum (`fmlal`), and a vector form of the
   native backend's sequences.
+
+## Version 0.19.0
+
+Version `0.19.0` (D228), done on 2026-11-23. Opened 2026-11-19 (D221): plan
+`presk-specs/implementation/presk-plan-0.19.0.md` (presk-specs !122). The
+language's constructs for seven core benchmarks, five of MLPerf
+Inference's models (BERT-large on SQuAD 1.1, ResNet-50 v1.5, YOLO11-L,
+Llama 3.1 8B Instruct, Whisper Large v3) and two trainings (BERT-large's
+SQuAD fine-tuning, and resnet20 on CIFAR-10): a window over an axis, which
+makes a convolution an `ein`; a max or min over an axis and over a
+window's valid positions; nearest upsampling; a module's state, which a
+training run carries outside the gradient (BatchNorm's running
+statistics); SGD with momentum; and the seven written as programs on
+their published weights, each checked against its reference as the same
+function.
+
+| Step | Contents | Status |
+|---|---|---|
+| 0 | The version opened (D221): questions 88–91, CB0's baseline; a test of the native backend's training in binary16 and `e8m15` that read a file no checkout has, which failed GitHub's jobs on 0.18.2, writes its own data | done |
+| 1 | `window` (D222): a dimension's floor `⌊e/k⌋`, the checker's rule (`E2017` unless the facts entail a position), a static assertion on a symbolic dimension a fact of its file (assumed, checked at calls, `E1004`, and at the run's dimensions, `E7001`), PSK-Core's `window` and `window_vjp` (the overlap-add), the interpreter, the precision analysis, a copy kernel whose padded loads PSK-Kernel's new integer comparison guards on every executor, static control for the SCoP mode, the PyTorch export (`unfold` over `F.pad`); the reference at draft v0.35 (presk-specs !123); CB1's half for `window` holds | done |
+| 2 | `max` and `min` over an axis, and `repeat` (D223): the axis forms, plain or over a mask as `softmax`'s, their derivative to the last of equal maxima through an indicator of no derivative; `max_pool`, `window`'s arguments, its padding holding no value, a position of padding alone refused (`E2018`); a mask's window; `repeat`, its count a positive constant, its adjoint a split and a sum; a max over an empty axis refused at the run (`E7003`); exact kernels with no new instruction, the same bits on every executor in the five types; the PyTorch export reading a max backwards for its gradient at a tie; the reference at draft v0.36 (presk-specs !124); CB1's half for them holds | done |
+| 3 | A module's state and `sgd` (D224): `state` declarations, leaves of the tree no gradient reaches and no optimizer updates; `batch_norm` over the batch's statistics in a training run, which updates its two states, and over the states elsewhere (`E2019`); a function's writes carried to its callers and the run, which puts them in `θ` after the step (`E5003` for what cannot be carried); `optimizer sgd`; a module's `static assert` (decision B1); an `ein` copy's length the renamed axis's; `presk train --data` binding the run's dimensions, `--weights`, `--optimizer-state`; `W0005`; the PyTorch export's buffers, `F.batch_norm` and `torch.optim.SGD`; `examples/coverage/resnet20.psk`; the reference at draft v0.37 (presk-specs !125); CB1's last part holds but for the update in the exported C, which has no form (the user's call), CB3 (a) holds | done |
+| 4 | ResNet-50 (D225): `examples/coverage/resnet50.psk`, MLPerf's model with its BatchNorm folded, 53 convolutions with a bias, 108 leaves; `experiments/vision/onnx_to_pskd.py` (MLPerf's ONNX initializers, each convolution's strides, padding and kernel checked), `imagenet_to_pskd.py` (the harness's own preprocessing); CB2 (a) holds, CB4's row reported (no decision differs on 1 000 images), CB7 reported; no change to the compiler | done |
+| 5 | YOLO11-L and Whisper Large v3 (D226): `examples/coverage/yolo11.psk`, Ultralytics' model at scale `l`, its BatchNorm's running statistics as states, its decoding with the anchor grid as constants, the image's grid the constants `HN` and `WN`, its weights and checks by `experiments/vision/yolo11_check.py` in `.venv-yolo` (Ultralytics, AGPL-3.0, in an environment of its own); `examples/coverage/whisper.psk`, encoder and decoder, its logits read with teacher forcing, its weights by `hf_to_pskd.py --map whisper`, its front end `experiments/speech/whisper_to_pskd.py`, its checks `whisper_check.py`; CB2 (b) and (c) hold; CB4's rows reported; the checker's witness search group by group, which YOLO11-L could not be checked without | done |
+| 6 | BERT-large on SQuAD and Llama 3.1 8B (D227): `examples/coverage/bert_squad.psk`, `bert.psk`'s network imported with its entries and its fine-tuning's AdamW `training run`, its weights by `experiments/squad/bert_to_pskd.py`, its features by the harness's own conversion (`squad_to_pskd.py`), its checks `bert_check.py`; `examples/coverage/llama31.psk`, `llama3.psk`'s architecture at 8B's configuration, its weights by `hf_to_pskd.py --map llama31`, its checks `experiments/llama/llama31_check.py`; CB2 (d) and (e) hold, CB3 (b) fails as written (the moments of two biases of zero gradient), CB4's rows reported; a checkpoint read leaf by leaf in the types a realization stores it in, no draws in the tree it is read against nor in `presk plan`'s capture, `presk run --out` | done |
+| 7 | The rows and version 0.19.0 (D228): CB5 and CB6 on falicon (`make cb5`, `make cb6`); `presk calibrate --precision --result`, the entry's exact result from the run its envelope is measured on; two entries, `block` in `llama31.psk` and `decode` in `whisper.psk`, and the converter's `--within`, so that the exact reference runs a model's parts; CB0 on the version's tree; `make test`, `check-examples`, `coverage`, `plan-check`, `run-examples`, `math-check` and `c-conformance`; the manual, the reference's Status, the report, the slides, the summary, the status note | done (2026-11-23), Whisper's two CB5 rows and two more CB6 solves by an addendum (2026-11-26) |
+
+| Statement | Content | Expected | Verdict |
+|---|---|---|---|
+| CB0 | Nothing moves: X1, `quant-table`, `step-table` and `tutorial` give the outputs of `601158f` (`v0.18.2`) byte for byte | holds | holds at every step (D221–D227) and on the version's tree (D228): X1's 22 files of step 3 differ by the version and commit lines and the envelopes' day, by design; the tables the base's bytes; the tutorial in its measurements, a measured number's width in the layout listings, and the version and usage lines; its exact-reference lines the base's; no output with a `W0005` |
+| CB1 | The constructs give the kernel interpreter's bits on the native and LLVM backends and in the exported C under three compilers; their derivatives agree with central differences at 128 bits; the PyTorch export's conformance tests pass | every bit | `window`'s, `max`/`min`'s and `repeat`'s parts hold (D222, D223); the state's and `sgd`'s holds but for a state's update in the exported C, which an exported program, the inference reading, does not have: fails as written (D224), accepted by the user |
+| CB2 | Each published program in `f64` on its weights gives its reference's `float64` outputs within 10⁻⁸ of the largest | holds | (a) **holds** (D225: ResNet-50 on 16 images, worst 2.6·10⁻¹⁵); (b) **holds** (D226: YOLO11-L's raw head outputs on 8 COCO images, worst 4.4·10⁻¹⁴); (c) **holds** (D226: Whisper's encoder states and logits on 8 windows, worst 1.9·10⁻¹² and 5.4·10⁻¹⁵); (d) **holds** (D227: BERT-large's start and end logits on 16 SQuAD features, worst 7.1·10⁻¹⁴); (e) **holds** (D227: Llama 3.1 8B's logits on 8 CNN/DailyMail prompts, worst 5.1·10⁻¹³) |
+| CB3 | resnet20's SGD step with BatchNorm and BERT-large's AdamW fine-tuning step give their references' in `float64` | holds | (a) **holds** (D224: 172 tensors, worst 5.2·10⁻¹³ against 10⁻⁸); (b) **fails as written** (D227: 65 of BERT-large's 69 tensors within 4.9·10⁻⁹; the two moments of the span head's bias and of the attention's key bias, whose gradient is exactly zero, are rounding noise on both sides, 10⁻¹⁷ and less, and differ by their own size) |
+| CB4 | The decisions in `f32` against each reference in `float32` | reported | ResNet-50: no top-1 decision of 1 000 differs, the smallest `float64` margin 1.3·10⁻³ (D225); YOLO11-L: none of the 5 540 detections kept on 100 COCO images differs, the same 4 differing from double in both, the mAP@0.5:0.95 0.5901 in all three (D226); Whisper: no greedy decision of 3 286 on 50 windows differs, the smallest `float64` margin 7.5·10⁻³ (D226); BERT: no answer span of 100 features differs, the smallest `float64` margin 0.15 (D227); Llama 3.1 8B: no greedy decision of 48 740 on 50 prompts and their continuations differs, both `f32` runs differing from `float64` at one position, the smallest `float64` margin 2.7·10⁻⁵ (D227) |
+| CB5 | One input of each through the exact reference, the `f64` run's gap under its static bound | holds | **holds on its six rows** (D228 and its addendum): ResNet-50's logits, YOLO11-L's head outputs, BERT-large's span logits, Llama 3.1 8B's block 0, Whisper's encoder states and its decoder's logits, each `f64` run 10⁻¹⁵ to 10⁻¹⁴ of its largest output from the exact result, and 2.9·10⁻¹³ on the encoder (2.0·10⁻¹⁴ to 5.8·10⁻¹² absolute), under the `cond` bound, which is vacuous on five (1.8·10¹¹, ∞, 3.0·10¹⁰⁷, 2.2·10³¹, 1.4·10⁹¹) and 2.7·10⁻⁴ on the block |
+| CB6 | ResNet-50's logits solved at ε\*(δ = 1 %), judged on held-out images | reported | reported (D228): at ε\*(1 %) = 6.35·10⁻³ and at MLPerf's δ = 0.7646 %, ε\* = 3.70·10⁻³, from 1 000 calibration images, the same realization (32 parameters in `f32`, three in `bf16`); on the 1 000 held-out images its gap, 1.52·10⁻², is 2.4 and 4.1 times the budgets, no decision changes and the top-1 is the exact decisions', 77.5 %; it stores 1.8 % more bytes and moves 4.6 % more than all-`f32`, whose gap is 4.9·10⁻⁵; with rule 2 off the solve moves 5–6 % more again, its gap still 2.0–4.2 times the budgets; on the menu `f64,f32` it gives all-`f32` with rule 2's 77 values at `f64`, 1.75 % more traffic than all-`f32` and a gap of 2.0·10⁻⁵, inside both budgets (the addendum) |
+| CB7 | ResNet-50's forward pass in `f32` natively, on the LLVM backend and in C against PyTorch eager | reported | reported (D225), read on the profile's plan, the same ten cores with the convolutions divided among the workers and untiled (the user's choice): 8.19× PyTorch's 22.1 ms in C (GCC 16.2), 9.06× on the LLVM backend, 16.5× natively, inside the predicted 5–50×; beside it the default layout, on one thread, 63.8×, 71.5× and 148× |
+
+## What 0.19.0 has, and what it does not
+
+**Has.**
+- A window over an axis (`window`), a view, which makes a convolution an
+  `ein`: padded, strided and dilated, its length a dimension's floor;
+  static assertions on symbolic dimensions as facts of their file (D222).
+- A max or a min over an axis, plain or over a mask, and its derivative
+  to the last of equal maxima; `max_pool`, its padding holding no value;
+  `repeat`, nearest upsampling (D223). Exact kernels, the same bits on
+  every executor in the five types (CB1).
+- A module's state, leaves no gradient reaches and no optimizer updates,
+  which a training run carries after the step; `batch_norm` over the
+  batch's statistics in training and over the states elsewhere;
+  `optimizer sgd` with momentum; `presk train --data`, `--weights`,
+  `--optimizer-state` (D224).
+- Seven benchmarks as programs in `examples/coverage/` on their published
+  weights: resnet20's training step on CIFAR-10, ResNet-50 v1.5, YOLO11-L,
+  Whisper Large v3, BERT-large on SQuAD 1.1 with its fine-tuning step, and
+  Llama 3.1 8B Instruct (D224–D227). In `f64` each is its reference's
+  function, within 10⁻¹¹ of the largest output and closer (CB2); in
+  `f32` no decision differs from its reference's in `float32` on its
+  inputs (CB4).
+- A checkpoint read leaf by leaf in the types a realization stores it in,
+  so that Llama 3.1 8B's 16 GB in `bf16` are read as they are stored;
+  `presk run --out` (D227).
+- `presk calibrate --precision --result`, and the exact reference on a
+  model's parts, one block of Llama 3.1 8B and Whisper's encoder and
+  decoder apart (D228); the `f64` runs 10⁻¹⁵ to 10⁻¹³ of their largest
+  output from the exact result, under the static bound (CB5).
+- ResNet-50's logits solved at a budget read off the exact margins of
+  1 000 images and judged on 1 000 others; a calibration whose batch
+  `--dim` gives beside `--samples` (D228, CB6).
+
+**Does not have.**
+- Speed on convolutions: ResNet-50's forward pass takes 8.19× PyTorch
+  eager's time in the exported C under the profile's plan, and 63.8× under
+  the default layout, its convolutions untiled (CB7).
+- A state's update in the exported C, which exports the inference
+  reading (CB1); and the training step's bits the same on every run: one
+  of four full runs of BERT-large's step differed at the rounding level
+  (D227, not sought).
+- BERT-large's AdamW step within 10⁻⁸ of PyTorch's on two moments whose
+  gradient is exactly zero, rounding noise on both sides (CB3 (b)).
+- The exact reference on Whisper or Llama 3.1 8B whole: at 128 bits a
+  real takes about 80 bytes, and Whisper's 1.54·10⁹ parameters alone
+  would fill falicon's memory (D228).
+- A static bound that says anything on a deep network: ResNet-50's is
+  10¹⁰ times its largest logit, BERT-large's 10¹⁰⁶ times, Whisper's
+  encoder's 10³⁰ and its decoder's 10⁸⁹, YOLO11-L's overflows `f64`; a
+  site's bound is its function's over all its calls (CB5).
+- A budget kept off the sample: the envelope's four images measure the
+  typical gap, and ResNet-50's solved realization exceeds ε\*(1 %) on 59
+  of the 1 000 held-out images; and, on ResNet-50, a solved realization
+  cheaper than all-`f32`, with rule 2 or without it (CB6).
+- The constructs of larger models: routing over experts, `scan`, the
+  scatter-add as a kernel, attention's variants, GroupNorm, frozen
+  parameters, the EMA of the weights; and the host's parts, NMS, the
+  audio front end, beam search and the KV cache.
